@@ -2390,9 +2390,9 @@ dependencies = [
 
 [[package]]
 name = "rovo"
-version = "0.4.17"
+version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "038a66eec05dc57d250434af877477e2948b9c222d11d0aef30e1b0d2e3ab601"
+checksum = "ca2ed3a8d243d58566f69cc9f48a5a70ceec88990c5cf9af402812135c6c7b5e"
 dependencies = [
  "aide",
  "axum",
@@ -2405,9 +2405,9 @@ dependencies = [
 
 [[package]]
 name = "rovo-macros"
-version = "0.4.17"
+version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bf54d68faa3d8216f14286502a492ccf8bacd808e15c3d237ab6386a1ebb414"
+checksum = "1f9238bc86ba6301a7d3919b9dc0e260f6f80c2e0af06861cd5de59eaaebf947"
 dependencies = [
  "proc-macro2",
  "quote",
