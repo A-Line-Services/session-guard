@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-11-30
+
+### Chores
+
+- chore(deps): bump EmbarkStudios/cargo-deny-action from 2.1.3 to 2.1.4 ([#36](https://github.com/A-Line-Services/session-guard/pull/36)) by @dependabot[bot]
+- chore(deps): bump sha2 from 0.11.1 to 0.11.2 ([#38](https://github.com/A-Line-Services/session-guard/pull/38)) by @dependabot[bot]
+- chore(deps): bump rovo from 0.4.17 to 0.4.18 ([#39](https://github.com/A-Line-Services/session-guard/pull/39)) by @dependabot[bot]
+- chore(deps): bump taiki-e/install-action from 2.90.6 to 2.90.10 ([#37](https://github.com/A-Line-Services/session-guard/pull/37)) by @dependabot[bot]
+
 ## [0.4.1] - 2026-11-24
 
 ### Bug Fixes
