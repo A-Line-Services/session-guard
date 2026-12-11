@@ -89,6 +89,7 @@ pub struct GuardConfig {
     pub(crate) max_header_len: usize,
     pub(crate) token_prefix: Option<String>,
     pub(crate) orphan_reissue_window: Option<time::Duration>,
+    pub(crate) orphan_reissue_limit: (u32, time::Duration),
 }
 
 impl Default for GuardConfig {
@@ -212,6 +213,11 @@ impl GuardConfig {
     pub fn orphan_reissue_window(&self) -> Option<Duration> {
         self.orphan_reissue_window.map(to_std)
     }
+
+    /// At most this many reissues per period before a lost reissue counts as reuse.
+    pub fn orphan_reissue_limit(&self) -> (u32, Duration) {
+        (self.orphan_reissue_limit.0, to_std(self.orphan_reissue_limit.1))
+    }
 }
 
 fn to_std(delta: time::Duration) -> Duration {
@@ -242,6 +248,7 @@ pub struct GuardConfigBuilder {
     max_header_len: usize,
     token_prefix: Option<String>,
     orphan_reissue_window: Option<Duration>,
+    orphan_reissue_limit: (u32, Duration),
 }
 
 impl Default for GuardConfigBuilder {
@@ -269,6 +276,7 @@ impl Default for GuardConfigBuilder {
             max_header_len: 512,
             token_prefix: None,
             orphan_reissue_window: None,
+            orphan_reissue_limit: (3, Duration::from_secs(60 * MINUTE)),
         }
     }
 }
@@ -366,9 +374,26 @@ impl GuardConfigBuilder {
     /// whoever holds the successor. Default off: orphans are reissued until
     /// `rotation.reuse_detection` prunes them.
     ///
+    /// Also bounds the reissue after a double loss (see
+    /// [`orphan_reissue_limit`](Self::orphan_reissue_limit)): past the window that orphan is
+    /// reuse.
+    ///
     /// Zero never reissues: a client that loses a single rotation response is signed out.
     pub fn orphan_reissue_window(mut self, window: Duration) -> Self {
         self.orphan_reissue_window = Some(window);
+        self
+    }
+
+    /// Bounds reissues after a double loss: the rotation reply was lost, then the reply with
+    /// the orphan's reissue was lost too, so the same client presents the orphan again after
+    /// the reissue's grace. While the session had fewer than `max` reissues in the last `per`
+    /// (each orphan reissue counts) and the reissue was never presented, the guard reissues
+    /// again; otherwise the orphan is reuse and the session is revoked. Needs a store that
+    /// tracks token use ([`SessionStore::reissued_tokens_since`](crate::SessionStore::reissued_tokens_since)).
+    ///
+    /// Default 3 per hour. `max` zero turns the double-loss reissue off. `per` must not be zero.
+    pub fn orphan_reissue_limit(mut self, max: u32, per: Duration) -> Self {
+        self.orphan_reissue_limit = (max, per);
         self
     }
 
@@ -501,6 +526,10 @@ impl GuardConfigBuilder {
                 .orphan_reissue_window
                 .map(|w| bounded(w, "orphan_reissue_window"))
                 .transpose()?,
+            orphan_reissue_limit: (
+                self.orphan_reissue_limit.0,
+                positive(self.orphan_reissue_limit.1, "orphan_reissue_limit")?,
+            ),
         })
     }
 }
@@ -542,7 +571,23 @@ mod tests {
         assert!(!c.keep_origin_client());
         assert_eq!(c.trusted_proxies(), &[]);
         assert_eq!(c.orphan_reissue_window(), None);
+        assert_eq!(c.orphan_reissue_limit(), (3, Duration::from_hours(1)));
         assert_eq!(c.alert_dedup_window(), Duration::ZERO);
+    }
+
+    #[test]
+    fn orphan_reissue_limit_is_set_and_validated() {
+        let c = GuardConfig::builder()
+            .orphan_reissue_limit(0, Duration::from_secs(60))
+            .build()
+            .unwrap();
+        assert_eq!(c.orphan_reissue_limit(), (0, Duration::from_secs(60)));
+        for bad in [Duration::ZERO, Duration::MAX] {
+            assert_eq!(
+                GuardConfig::builder().orphan_reissue_limit(3, bad).build().unwrap_err(),
+                ConfigError::InvalidDuration("orphan_reissue_limit")
+            );
+        }
     }
 
     #[test]

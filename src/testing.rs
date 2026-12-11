@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::{
     checks::Check,
-    event::{ClientSummary, EventKind, SessionEvent, SessionOrigin},
+    event::{ClientSummary, EventKind, SessionEvent, SessionOrigin, StaleToken},
     fingerprint::{Baseline, Fingerprint},
     intel::Anonymity,
     store::{ClaimScope, Rotation, SessionRecord, SessionStore, SessionUpdate, Supersede},
@@ -56,6 +56,8 @@ macro_rules! store_conformance {
             newer_used_tokens_are_listed,
             mark_used_sets_once,
             mark_used_reaches_the_rotated_token,
+            last_use_is_tracked,
+            reissued_tokens_are_counted,
             none_fields_are_preserved,
             prune_superseded_tokens,
             delete_session_removes_tokens,
@@ -502,6 +504,112 @@ pub async fn mark_used_sets_once<St: SessionStore>(store: St) {
     assert_eq!(found.session.last_seen_at, now + secs(9));
 }
 
+/// `mark_used` moves `last_used_at` on every call except the one naming the token its own
+/// rotation inserts (a reissue), also in [`SessionStore::newer_used_tokens`]. Skipped by stores
+/// that do not track it ([`SessionStore::reissued_tokens_since`] returns `None`).
+pub async fn last_use_is_tracked<St: SessionStore>(store: St) {
+    let now = now_secs();
+    let session = sample_session(now);
+    let first = random_hash();
+    store.insert_session(&session, &first).await.unwrap();
+    if store.reissued_tokens_since(session.id, now).await.unwrap().is_none() {
+        return;
+    }
+    let found = store.find_by_token(&first).await.unwrap().unwrap();
+    assert_eq!(found.token.last_used_at, None);
+
+    let second = random_hash();
+    store
+        .apply(&SessionUpdate {
+            mark_used: Some(second),
+            ..rotate(session.id, now + secs(2), rotation(second, Supersede::Exact(first), now))
+        })
+        .await
+        .unwrap();
+    let found = store.find_by_token(&second).await.unwrap().unwrap();
+    assert_eq!(found.token.first_used_at, Some(now + secs(2)));
+    assert_eq!(found.token.last_used_at, None, "a reissue is used but not presented");
+    if let Some(listed) = store.newer_used_tokens(&first).await.unwrap() {
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].last_used_at, None);
+    }
+
+    store
+        .apply(&SessionUpdate {
+            mark_used: Some(second),
+            ..SessionUpdate::touch(session.id, now + secs(7))
+        })
+        .await
+        .unwrap();
+    let found = store.find_by_token(&second).await.unwrap().unwrap();
+    assert_eq!(found.token.first_used_at, Some(now + secs(2)));
+    assert_eq!(found.token.last_used_at, Some(now + secs(7)));
+    if let Some(listed) = store.newer_used_tokens(&first).await.unwrap() {
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].last_used_at, Some(now + secs(7)));
+    }
+}
+
+/// [`SessionStore::reissued_tokens_since`] counts the session's tokens marked used by the
+/// update that issued them, issued at or after the cutoff. Skipped by stores without it.
+pub async fn reissued_tokens_are_counted<St: SessionStore>(store: St) {
+    let now = now_secs();
+    let session = sample_session(now);
+    let first = random_hash();
+    store.insert_session(&session, &first).await.unwrap();
+    let Some(count) = store.reissued_tokens_since(session.id, now).await.unwrap() else {
+        return;
+    };
+    assert_eq!(count, 0);
+
+    // A reissue at +2, a plain rotation at +4 used later, a reissue at +6.
+    let tokens: Vec<TokenHash> = (0..3).map(|_| random_hash()).collect();
+    let mut previous = first;
+    for (offset, (token, reissue)) in [(2, (tokens[0], true)), (4, (tokens[1], false)), (6, (tokens[2], true))] {
+        store
+            .apply(&SessionUpdate {
+                mark_used: reissue.then_some(token),
+                ..rotate(session.id, now + secs(offset), rotation(token, Supersede::Exact(previous), now))
+            })
+            .await
+            .unwrap();
+        previous = token;
+    }
+    store
+        .apply(&SessionUpdate {
+            mark_used: Some(tokens[1]),
+            ..SessionUpdate::touch(session.id, now + secs(5))
+        })
+        .await
+        .unwrap();
+
+    let count = |since| store.reissued_tokens_since(session.id, since);
+    assert_eq!(count(now).await.unwrap(), Some(2));
+    assert_eq!(count(now + secs(2)).await.unwrap(), Some(2));
+    assert_eq!(count(now + secs(3)).await.unwrap(), Some(1));
+    assert_eq!(count(now + secs(7)).await.unwrap(), Some(0));
+    assert_eq!(store.reissued_tokens_since(Uuid::new_v4(), now).await.unwrap(), Some(0));
+}
+
+/// For stores that track token use: [`last_use_is_tracked`] and
+/// [`reissued_tokens_are_counted`] must not skip. Not part of [`store_conformance!`].
+pub async fn token_use_is_supported<St: SessionStore>(store: St) {
+    let now = now_secs();
+    let session = sample_session(now);
+    let token = random_hash();
+    store.insert_session(&session, &token).await.unwrap();
+    assert_eq!(store.reissued_tokens_since(session.id, now).await.unwrap(), Some(0));
+    store
+        .apply(&SessionUpdate {
+            mark_used: Some(token),
+            ..SessionUpdate::touch(session.id, now + secs(1))
+        })
+        .await
+        .unwrap();
+    let found = store.find_by_token(&token).await.unwrap().unwrap();
+    assert_eq!(found.token.last_used_at, Some(now + secs(1)));
+}
+
 /// `mark_used` may name the token the same update's rotation inserts.
 pub async fn mark_used_reaches_the_rotated_token<St: SessionStore>(store: St) {
     let now = now_secs();
@@ -741,6 +849,7 @@ pub async fn events_record_and_purge<St: SessionStore>(store: St) {
             ..ClientSummary::default()
         },
         at,
+        stale_token: Some(StaleToken::new(std::time::Duration::from_millis(61_500), true)),
     };
     store.record_event(&event).await.unwrap();
     store
@@ -749,6 +858,7 @@ pub async fn events_record_and_purge<St: SessionStore>(store: St) {
             score: None,
             signals: vec![],
             client: ClientSummary::default(),
+            stale_token: None,
             ..event.clone()
         })
         .await

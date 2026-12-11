@@ -19,7 +19,7 @@ use super::{
 use crate::{
     checks::Check,
     error::StoreError,
-    event::{ClientSummary, EventKind, SessionEvent, SessionOrigin},
+    event::{ClientSummary, EventKind, SessionEvent, SessionOrigin, StaleToken},
     fingerprint::Baseline,
     token::TokenHash,
 };
@@ -567,6 +567,8 @@ struct EventRow<'a> {
     client: &'a ClientSummary,
     #[serde(with = "crate::rfc3339")]
     at: OffsetDateTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_token: Option<&'a StaleToken>,
 }
 
 impl SessionStore for ValkeyStore {
@@ -652,6 +654,8 @@ impl SessionStore for ValkeyStore {
                 hash: *token,
                 issued_at: parse_time(issued)?,
                 first_used_at: parse_optional_time(used)?,
+                // Not tracked: a used token counts as presented, so a reissue is never spared.
+                last_used_at: parse_optional_time(used)?,
                 superseded_at: parse_optional_time(superseded)?,
             },
             newer_token_used: newer == "1",
@@ -675,6 +679,7 @@ impl SessionStore for ValkeyStore {
                     hash: TokenHash::from_hex(hex).ok_or("valkey store: malformed token hash")?,
                     issued_at: parse_time(issued)?,
                     first_used_at: parse_optional_time(used)?,
+                    last_used_at: parse_optional_time(used)?,
                     superseded_at: parse_optional_time(superseded)?,
                 })
             })
@@ -859,6 +864,7 @@ impl SessionStore for ValkeyStore {
             user_agent: event.user_agent.as_deref(),
             client: &event.client,
             at: event.at,
+            stale_token: event.stale_token.as_ref(),
         };
         let _added: i64 = redis::cmd("ZADD")
             .arg(self.plain_key(session_bucket(event.session_id), "e"))

@@ -44,6 +44,11 @@ async fn newer_used_tokens_are_supported() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn token_use_is_supported() {
+    session_guard::testing::token_use_is_supported(store().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_apply_from_tasks_has_one_winner() {
     let store = store().await;
     let store = store.clone();

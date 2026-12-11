@@ -80,6 +80,12 @@ pub struct TokenRecord {
     pub first_used_at: Option<OffsetDateTime>,
     /// When a newer token replaced it. `None` for the session's current token.
     pub superseded_at: Option<OffsetDateTime>,
+    /// When a client last presented it: [`SessionUpdate::mark_used`] sets it, except for a
+    /// reissue (the token the same update's rotation inserts), which is used but not presented.
+    /// The guard marks a reissued token again on its first presentation, so `None` with
+    /// `first_used_at` set means a reissue no client holds yet. Stores that do not track it
+    /// report `first_used_at` here, so the guard never treats a reissue as unpresented.
+    pub last_used_at: Option<OffsetDateTime>,
 }
 
 /// Result of [`SessionStore::find_by_token`].
@@ -135,7 +141,8 @@ pub struct SessionUpdate {
     pub session_id: Uuid,
     /// The request time; `last_seen_at` becomes this.
     pub now: OffsetDateTime,
-    /// Set this token's `first_used_at` to `now` if it is still unset.
+    /// Set this token's `first_used_at` to `now` if it is still unset, and its
+    /// `last_used_at` to `now` unless it is the token this update's rotation inserts.
     pub mark_used: Option<TokenHash>,
     /// Replace the baseline.
     pub baseline: Option<Baseline>,
@@ -202,12 +209,29 @@ pub trait SessionStore: Send + Sync + 'static {
         std::future::ready(Ok(None))
     }
 
+    /// How many of the session's tokens issued at or after `since` were reissues: marked used
+    /// by the update that issued them (`first_used_at == issued_at`). `None` means the store
+    /// does not support this lookup.
+    ///
+    /// The guard bounds how often it reissues a token whose earlier reissue was lost with it
+    /// (see [`orphan_reissue_limit`](crate::GuardConfigBuilder::orphan_reissue_limit)). Without
+    /// it (the default) such a token always counts as reuse and revokes the session.
+    fn reissued_tokens_since(
+        &self,
+        session_id: Uuid,
+        since: OffsetDateTime,
+    ) -> impl Future<Output = Result<Option<u32>, StoreError>> + Send {
+        let _ = (session_id, since);
+        std::future::ready(Ok(None))
+    }
+
     /// Applies `update` atomically, in this order:
     ///
     /// 1. If `rotation` is set and its [`Supersede`] condition holds for the current token:
     ///    supersede it, insert the new token as current, prune old superseded tokens.
-    /// 2. Mark `mark_used` used if it belongs to the session and is unused; this includes the
-    ///    token step 1 just inserted.
+    /// 2. If `mark_used` belongs to the session, set its `first_used_at` (if unset) and its
+    ///    `last_used_at` to `now`. It may name the token step 1 just inserted (a reissue):
+    ///    that one gets `first_used_at` only.
     /// 3. Set `last_seen_at = now` and every `Some` field.
     ///
     /// A session must never have more than one current token. Returns whether the rotation
@@ -286,6 +310,14 @@ impl<T: SessionStore> SessionStore for std::sync::Arc<T> {
         token: &TokenHash,
     ) -> impl Future<Output = Result<Option<Vec<TokenRecord>>, StoreError>> + Send {
         (**self).newer_used_tokens(token)
+    }
+
+    fn reissued_tokens_since(
+        &self,
+        session_id: Uuid,
+        since: OffsetDateTime,
+    ) -> impl Future<Output = Result<Option<u32>, StoreError>> + Send {
+        (**self).reissued_tokens_since(session_id, since)
     }
 
     fn apply(&self, update: &SessionUpdate) -> impl Future<Output = Result<bool, StoreError>> + Send {

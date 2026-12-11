@@ -81,6 +81,7 @@ impl State {
                     issued_at: now,
                     first_used_at: None,
                     superseded_at: None,
+                    last_used_at: None,
                 });
                 self.token_index.insert(rotation.new_token, update.session_id);
                 let cutoff = rotation.prune_superseded_before;
@@ -97,9 +98,13 @@ impl State {
         }
         if let Some(hash) = update.mark_used
             && let Some(token) = entry.tokens.iter_mut().find(|t| t.hash == hash)
-            && token.first_used_at.is_none()
         {
-            token.first_used_at = Some(now);
+            token.first_used_at.get_or_insert(now);
+            // A token marked by the update that issued it is a reissue: used, but not presented.
+            let reissued = rotated && update.rotation.is_some_and(|r| r.new_token == hash);
+            if !reissued {
+                token.last_used_at = Some(now);
+            }
         }
         let record = &mut entry.record;
         record.last_seen_at = now;
@@ -188,6 +193,7 @@ impl SessionStore for MemoryStore {
                             issued_at: session.created_at,
                             first_used_at: None,
                             superseded_at: None,
+                            last_used_at: None,
                         }],
                     },
                 );
@@ -230,6 +236,23 @@ impl SessionStore for MemoryStore {
                     )
                 });
             Some(newer.unwrap_or_default())
+        })
+    }
+
+    fn reissued_tokens_since(
+        &self,
+        session_id: Uuid,
+        since: OffsetDateTime,
+    ) -> impl Future<Output = Result<Option<u32>, StoreError>> + Send {
+        self.with(|state| {
+            let count = state.sessions.get(&session_id).map_or(0, |entry| {
+                entry
+                    .tokens
+                    .iter()
+                    .filter(|t| t.issued_at >= since && t.first_used_at == Some(t.issued_at))
+                    .count()
+            });
+            Some(u32::try_from(count).unwrap_or(u32::MAX))
         })
     }
 
@@ -334,6 +357,11 @@ mod tests {
     #[tokio::test]
     async fn newer_used_tokens_are_supported() {
         crate::testing::newer_used_tokens_are_supported(MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn token_use_is_supported() {
+        crate::testing::token_use_is_supported(MemoryStore::new()).await;
     }
 
     #[tokio::test]

@@ -162,12 +162,15 @@ impl PgStore {
         };
         if let Some(hash) = update.mark_used {
             sqlx::query(
-                "UPDATE session_guard_tokens SET first_used_at = $3
-                 WHERE hash = $1 AND session_id = $2 AND first_used_at IS NULL",
+                "UPDATE session_guard_tokens SET first_used_at = COALESCE(first_used_at, $3),
+                     last_used_at = CASE WHEN $4 THEN last_used_at ELSE $3 END
+                 WHERE hash = $1 AND session_id = $2",
             )
             .bind(&hash.as_bytes()[..])
             .bind(update.session_id)
             .bind(update.now)
+            // A token marked by the update that issued it is a reissue: used, but not presented.
+            .bind(rotated && update.rotation.is_some_and(|r| r.new_token == hash))
             .execute(&mut **tx)
             .await?;
         }
@@ -225,6 +228,7 @@ fn lookup_from_row(row: &PgRow) -> Result<TokenLookup, sqlx::Error> {
             issued_at: row.try_get("issued_at")?,
             first_used_at: row.try_get("first_used_at")?,
             superseded_at: row.try_get("superseded_at")?,
+            last_used_at: row.try_get("last_used_at")?,
         },
         newer_token_used: row.try_get("newer_token_used")?,
     })
@@ -264,7 +268,7 @@ impl SessionStore for PgStore {
         let row = sqlx::query(
             "SELECT s.id, s.subject, s.created_at, s.authenticated_at, s.last_seen_at, s.expires_at,
                     s.step_up_required, s.baseline, s.origin,
-                    t.hash, t.issued_at, t.first_used_at, t.superseded_at,
+                    t.hash, t.issued_at, t.first_used_at, t.superseded_at, t.last_used_at,
                     EXISTS (
                         SELECT 1 FROM session_guard_tokens n
                         WHERE n.session_id = t.session_id AND n.seq > t.seq AND n.first_used_at IS NOT NULL
@@ -281,7 +285,7 @@ impl SessionStore for PgStore {
 
     async fn newer_used_tokens(&self, token: &TokenHash) -> Result<Option<Vec<TokenRecord>>, StoreError> {
         let rows = sqlx::query(
-            "SELECT n.hash, n.issued_at, n.first_used_at, n.superseded_at
+            "SELECT n.hash, n.issued_at, n.first_used_at, n.superseded_at, n.last_used_at
              FROM session_guard_tokens t
              JOIN session_guard_tokens n
                ON n.session_id = t.session_id AND n.seq > t.seq AND n.first_used_at IS NOT NULL
@@ -300,10 +304,23 @@ impl SessionStore for PgStore {
                     issued_at: row.try_get("issued_at")?,
                     first_used_at: row.try_get("first_used_at")?,
                     superseded_at: row.try_get("superseded_at")?,
+                    last_used_at: row.try_get("last_used_at")?,
                 })
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()?;
         Ok(Some(tokens))
+    }
+
+    async fn reissued_tokens_since(&self, session_id: Uuid, since: OffsetDateTime) -> Result<Option<u32>, StoreError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM session_guard_tokens
+             WHERE session_id = $1 AND issued_at >= $2 AND first_used_at = issued_at",
+        )
+        .bind(session_id)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Some(u32::try_from(count).unwrap_or(u32::MAX)))
     }
 
     async fn apply(&self, update: &SessionUpdate) -> Result<bool, StoreError> {
@@ -365,8 +382,9 @@ impl SessionStore for PgStore {
         let signals: Vec<&str> = event.signals.iter().map(|c| c.as_str()).collect();
         sqlx::query(
             "INSERT INTO session_guard_events
-                 (session_id, subject, kind, enforced, score, signals, ip, user_agent, client, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                 (session_id, subject, kind, enforced, score, signals, ip, user_agent, client, created_at,
+                  stale_token)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(event.session_id)
         .bind(&event.subject)
@@ -378,6 +396,7 @@ impl SessionStore for PgStore {
         .bind(event.user_agent.as_deref())
         .bind(sqlx::types::Json(&event.client))
         .bind(event.at)
+        .bind(event.stale_token.as_ref().map(sqlx::types::Json))
         .execute(&self.pool)
         .await?;
         Ok(())
