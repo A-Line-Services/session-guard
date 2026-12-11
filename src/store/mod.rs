@@ -83,21 +83,26 @@ pub struct TokenRecord {
     /// When it was last marked used. A reissue is marked by the update whose rotation inserts
     /// it, so it starts at `issued_at`; every other [`SessionUpdate::mark_used`] is a
     /// presentation and sets it to the update's `now`, but strictly after `issued_at` (one
-    /// microsecond after it if `now` is not later). So `last_used_at == issued_at` holds exactly
-    /// until a client presents the reissue (see
+    /// microsecond after it if `now` is not later). So `last_used_at == issued_at` holds until
+    /// a client presents the reissue to [`Guard::authenticate`](crate::Guard::authenticate) of
+    /// a version that records it ([`Guard::peek`](crate::Guard::peek) never marks it; see
     /// [`is_unpresented_reissue`](Self::is_unpresented_reissue)).
     ///
     /// `None` means unknown, and counts as presented: a token never used, one used before this
-    /// field existed, one written by a binary that does not set it (during a rolling upgrade),
-    /// or one from a store that does not track it.
+    /// field existed, one written by a binary that does not set it, or one from a store that
+    /// does not track it. During a rolling upgrade an older binary also reads and presents
+    /// tokens without updating this field, so a reissue it served keeps
+    /// `last_used_at == issued_at`; hence the double-loss reissue is off until every instance
+    /// tracks it (see [`orphan_reissue_limit`](crate::GuardConfigBuilder::orphan_reissue_limit)).
     pub last_used_at: Option<OffsetDateTime>,
 }
 
 impl TokenRecord {
     /// Whether this is a reissue no client has presented yet: marked used when issued
     /// (`first_used_at == issued_at`) and never since (`last_used_at == issued_at`). Rows without
-    /// `last_used_at` (older binaries, stores that do not track it) never qualify, so the guard
-    /// only spares a double-loss orphan on positive evidence that its reissue was lost.
+    /// `last_used_at` (older binaries, stores that do not track it) never qualify. Older
+    /// binaries also present reissues without marking them, which is why the double-loss
+    /// reissue is opt-in.
     pub fn is_unpresented_reissue(&self) -> bool {
         self.first_used_at == Some(self.issued_at) && self.last_used_at == Some(self.issued_at)
     }

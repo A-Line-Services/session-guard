@@ -276,7 +276,7 @@ impl Default for GuardConfigBuilder {
             max_header_len: 512,
             token_prefix: None,
             orphan_reissue_window: None,
-            orphan_reissue_limit: (3, Duration::from_secs(60 * MINUTE)),
+            orphan_reissue_limit: (0, Duration::from_secs(60 * MINUTE)),
         }
     }
 }
@@ -397,12 +397,21 @@ impl GuardConfigBuilder {
     ///
     /// A double-loss reissue leaves the orphan with a second used newer token, so losing that
     /// reply too (a third loss) is always reuse. Each double loss takes two reissues (the
-    /// orphan's and the one after it), so the default allows about one per hour. How long an
+    /// orphan's and the one after it), so 3 per hour allows about one per hour. How long an
     /// orphan stays eligible is bounded by
     /// [`orphan_reissue_window`](Self::orphan_reissue_window), or by `rotation.reuse_detection`
     /// when that is off (the default).
     ///
-    /// Default 3 per hour. `max` zero turns the double-loss reissue off. `per` must not be zero.
+    /// Only presentations through [`Guard::authenticate`](crate::Guard::authenticate) (and the
+    /// step-up flagging it does) mark a reissue presented. [`Guard::peek`](crate::Guard::peek)
+    /// and a request rejected because the session already awaits step-up present it without
+    /// marking it, so a client that only ever does those still counts as not holding it.
+    ///
+    /// Opt-in: enable it only after every instance runs this version. Older instances present
+    /// tokens without recording it, so a reissue they served still looks unpresented and its
+    /// orphan could be spared while a client holds the reissue.
+    ///
+    /// Default 0 per hour: off, every double loss is reuse. `per` must not be zero.
     pub fn orphan_reissue_limit(mut self, max: u32, per: Duration) -> Self {
         self.orphan_reissue_limit = (max, per);
         self
@@ -582,7 +591,7 @@ mod tests {
         assert!(!c.keep_origin_client());
         assert_eq!(c.trusted_proxies(), &[]);
         assert_eq!(c.orphan_reissue_window(), None);
-        assert_eq!(c.orphan_reissue_limit(), (3, Duration::from_hours(1)));
+        assert_eq!(c.orphan_reissue_limit(), (0, Duration::from_hours(1)));
         assert_eq!(c.alert_dedup_window(), Duration::ZERO);
     }
 

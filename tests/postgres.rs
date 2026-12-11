@@ -5,10 +5,18 @@
 
 mod support;
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use session_guard::{ClaimScope, EventKind, PgStore, Rotation, SessionStore, SessionUpdate, Supersede, testing};
+use session_guard::{
+    ClaimScope, ClientContext, EventKind, Guard, GuardConfig, IpInfo, ManualClock, Outcome, PgStore, Rotation,
+    SessionEvent, SessionRecord, SessionStore, SessionUpdate, StoreError, Supersede, TokenHash, TokenLookup,
+    TokenRecord, testing,
+};
 use sqlx::{PgPool, postgres::PgPoolOptions};
+use time::OffsetDateTime;
 use support::postgres_url;
 use uuid::Uuid;
 
@@ -185,4 +193,125 @@ async fn debug_does_not_leak_connection_details() {
     assert!(debug.starts_with("PgStore"));
     assert!(!debug.contains("postgres:postgres"), "{debug}");
     assert!(!debug.contains("password"), "{debug}");
+}
+
+/// A [`PgStore`] that holds every double-loss check until all parallel requests made it.
+#[derive(Clone)]
+struct Gated {
+    inner: PgStore,
+    barrier: Arc<tokio::sync::Barrier>,
+}
+
+impl SessionStore for Gated {
+    async fn insert_session(&self, session: &SessionRecord, token: &TokenHash) -> Result<(), StoreError> {
+        self.inner.insert_session(session, token).await
+    }
+
+    async fn find_by_token(&self, token: &TokenHash) -> Result<Option<TokenLookup>, StoreError> {
+        self.inner.find_by_token(token).await
+    }
+
+    async fn newer_used_tokens(&self, token: &TokenHash) -> Result<Option<Vec<TokenRecord>>, StoreError> {
+        self.inner.newer_used_tokens(token).await
+    }
+
+    async fn reissued_tokens_since(&self, session_id: Uuid, since: OffsetDateTime) -> Result<Option<u32>, StoreError> {
+        let count = self.inner.reissued_tokens_since(session_id, since).await;
+        self.barrier.wait().await;
+        count
+    }
+
+    async fn apply(&self, update: &SessionUpdate) -> Result<bool, StoreError> {
+        self.inner.apply(update).await
+    }
+
+    async fn delete_session(&self, session_id: Uuid) -> Result<bool, StoreError> {
+        self.inner.delete_session(session_id).await
+    }
+
+    async fn delete_subject_sessions(&self, subject: &str) -> Result<Vec<Uuid>, StoreError> {
+        self.inner.delete_subject_sessions(subject).await
+    }
+
+    async fn list_subject_sessions(&self, subject: &str) -> Result<Vec<SessionRecord>, StoreError> {
+        self.inner.list_subject_sessions(subject).await
+    }
+
+    async fn delete_expired(&self, now: OffsetDateTime, idle_cutoff: OffsetDateTime) -> Result<u64, StoreError> {
+        self.inner.delete_expired(now, idle_cutoff).await
+    }
+
+    async fn record_event(&self, event: &SessionEvent) -> Result<(), StoreError> {
+        self.inner.record_event(event).await
+    }
+
+    async fn delete_events_before(&self, cutoff: OffsetDateTime) -> Result<u64, StoreError> {
+        self.inner.delete_events_before(cutoff).await
+    }
+}
+
+fn chrome_on_windows() -> ClientContext {
+    ClientContext::new("203.0.113.7".parse().unwrap())
+        .with_user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 \
+             Safari/537.36",
+        )
+        .with_ch_platform("\"Windows\"")
+        .with_ch_mobile(false)
+        .with_accept_language("en-US,en;q=0.9")
+}
+
+fn rotated(outcome: Outcome<Uuid>) -> Option<String> {
+    match outcome {
+        Outcome::Authenticated(a) => a.rotated.map(|t| t.expose().to_owned()),
+        Outcome::Rejected(r) => panic!("expected authenticated, got {r:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_double_loss_requests_rotate_once() {
+    const PARALLEL: usize = 4;
+    let store = Gated {
+        inner: store().await,
+        barrier: Arc::new(tokio::sync::Barrier::new(PARALLEL)),
+    };
+    let clock = ManualClock::new(testing::now_secs());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let config = GuardConfig::builder()
+        .orphan_reissue_limit(3, Duration::from_hours(1))
+        .build()
+        .unwrap();
+    let guard: Guard<Gated> = Guard::builder(store, config)
+        .ip_intel(|_| IpInfo::new(Some("US".into()), Some(64500)))
+        .clock(clock.clone())
+        .on_event(move |e: &SessionEvent| sink.lock().unwrap().push(e.kind))
+        .build();
+    let ctx = chrome_on_windows();
+
+    // Lose the rotation reply, then the orphan's reissue reply.
+    let t0 = guard.login(&Uuid::new_v4(), &ctx, None).await.unwrap().token;
+    let t0 = t0.expose().to_owned();
+    clock.advance(Duration::from_mins(11));
+    rotated(guard.authenticate(&t0, &ctx).await.unwrap()).unwrap();
+    clock.advance(Duration::from_mins(1));
+    rotated(guard.authenticate(&t0, &ctx).await.unwrap()).unwrap();
+    clock.advance(Duration::from_mins(5));
+
+    // Every request passes the double-loss check; one rotates, the rest find it rotated.
+    let tasks: Vec<_> = (0..PARALLEL)
+        .map(|_| {
+            let (guard, ctx, t0) = (guard.clone(), ctx.clone(), t0.clone());
+            tokio::spawn(async move { rotated(guard.authenticate(&t0, &ctx).await.unwrap()) })
+        })
+        .collect();
+    let mut issued = Vec::new();
+    for task in tasks {
+        issued.extend(task.await.unwrap());
+    }
+    assert_eq!(issued.len(), 1, "exactly one rotation");
+    let kinds = events.lock().unwrap().clone();
+    assert!(!kinds.contains(&EventKind::TokenReuse), "{kinds:?}");
+    assert_eq!(kinds.iter().filter(|k| **k == EventKind::TokenReissued).count(), 2);
+    rotated(guard.authenticate(&issued[0], &ctx).await.unwrap());
 }

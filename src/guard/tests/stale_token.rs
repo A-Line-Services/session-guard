@@ -42,7 +42,12 @@ async fn orphan_reissue_reports_an_unused_successor() {
 
 #[tokio::test]
 async fn double_loss_reissue_reports_a_used_successor() {
-    let h = harness();
+    let h = harness_with(
+        GuardConfig::builder()
+            .orphan_reissue_limit(3, mins(60))
+            .build()
+            .unwrap(),
+    );
     let t0 = orphan(&h, Uuid::new_v4()).await;
     authenticated(h.guard.authenticate(&t0, &home()).await.unwrap());
     h.advance(mins(3));

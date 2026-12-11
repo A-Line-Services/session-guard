@@ -462,7 +462,7 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
         let mut rotated = None;
         if update.rotation.is_some() || update.mark_used.is_some() || update.baseline.is_some() || seen_due {
             let did_rotate = inner.store.apply(&update).await?;
-            if !did_rotate && lost_reissue.is_some() {
+            if !did_rotate && self.client_holds_reissue(lost_reissue, now).await? {
                 // The reissue was presented after `spare_reuse` looked: a client holds it.
                 self.revoke_for_reuse(session, ctx, stale_token).await?;
                 return Ok(Outcome::Rejected(Rejection::Revoked));
@@ -529,6 +529,10 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
     /// Looks a token up without changing anything: no rotation, no `last_seen` write, no
     /// checks. `None` unless the token is current (or within its grace period) and the session
     /// is live.
+    ///
+    /// Nor does it mark the token presented: a reissue only ever peeked still counts as lost
+    /// for the double-loss reissue (see
+    /// [`orphan_reissue_limit`](crate::GuardConfigBuilder::orphan_reissue_limit)).
     ///
     /// # Errors
     ///
@@ -874,7 +878,9 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
     ///   since ([`is_unpresented_reissue`](crate::store::TokenRecord::is_unpresented_reissue):
     ///   its reply was lost as well), the orphan is within `orphan_reissue_window` and the
     ///   session is under `orphan_reissue_limit`. The rotation rechecks the reissue in the
-    ///   store, so one presented in between still makes this reuse.
+    ///   store, so one presented in between still makes this reuse; one a parallel request
+    ///   with the same orphan reissued first is accepted like `Raced` (see
+    ///   `client_holds_reissue`).
     ///
     /// A replay from elsewhere, or of a token whose successor a client did use, stays reuse.
     async fn spare_reuse(
@@ -920,6 +926,39 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
         Ok(match reissues {
             Some(count) if count < max => Some(Spare::LostReissue(successor.hash)),
             _ => None,
+        })
+    }
+
+    /// After a double-loss rotation of `lost_reissue` failed: whether a client holds that
+    /// reissue, so the orphan is reuse. Not when a parallel request carrying the same orphan
+    /// rotated it first: the reissue still shows no presentation and its only newer used token
+    /// is the current one, reissued within `rotation_grace`. `None` (no double loss): `false`.
+    async fn client_holds_reissue(
+        &self,
+        lost_reissue: Option<TokenHash>,
+        now: OffsetDateTime,
+    ) -> Result<bool, GuardError> {
+        let Some(reissue) = lost_reissue else {
+            return Ok(false);
+        };
+        let store = &self.inner.store;
+        let grace = self.inner.config.rotation_grace;
+        let Some(lookup) = store.find_by_token(&reissue).await? else {
+            return Ok(true);
+        };
+        if lookup.token.superseded_at.is_none() || !lookup.token.is_unpresented_reissue() {
+            return Ok(true);
+        }
+        let Some(newer) = store.newer_used_tokens(&reissue).await? else {
+            return Ok(true);
+        };
+        Ok(match newer.as_slice() {
+            [successor] => {
+                successor.superseded_at.is_some()
+                    || successor.first_used_at != Some(successor.issued_at)
+                    || now - successor.issued_at > grace
+            }
+            _ => true,
         })
     }
 

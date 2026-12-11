@@ -3,6 +3,30 @@
 
 use super::*;
 
+/// Double-loss reissues are opt-in: the default limit is zero.
+fn spares() -> Harness {
+    spares_with(GuardConfig::builder())
+}
+
+fn spares_with(config: crate::config::GuardConfigBuilder) -> Harness {
+    harness_with(config.orphan_reissue_limit(3, mins(60)).build().unwrap())
+}
+
+#[tokio::test]
+async fn default_config_never_spares_a_double_loss() {
+    let h = harness();
+    let t0 = double_loss(&h, Uuid::new_v4()).await;
+    h.advance(mins(4));
+
+    assert_eq!(
+        rejected(h.guard.authenticate(&t0, &home()).await.unwrap()),
+        Rejection::Revoked
+    );
+    assert_eq!(h.count(EventKind::TokenReissued), 1);
+    assert_eq!(h.count(EventKind::TokenReuse), 1);
+    assert_eq!(h.store.session_count(), 0);
+}
+
 /// Logs in, loses the rotation reply and then the reissue reply. Returns the orphan the client
 /// still holds, one minute after the lost reissue.
 async fn double_loss(h: &Harness, user: Uuid) -> String {
@@ -16,7 +40,7 @@ async fn double_loss(h: &Harness, user: Uuid) -> String {
 
 #[tokio::test]
 async fn orphan_presented_again_after_a_lost_reissue_is_reissued_again() {
-    let h = harness();
+    let h = spares();
     let t0 = double_loss(&h, Uuid::new_v4()).await;
     h.advance(mins(4));
 
@@ -31,7 +55,7 @@ async fn orphan_presented_again_after_a_lost_reissue_is_reissued_again() {
 
 #[tokio::test]
 async fn orphan_after_its_reissue_was_presented_is_reuse() {
-    let h = harness();
+    let h = spares();
     let t0 = orphan(&h, Uuid::new_v4()).await;
     let reissued = authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
         .rotated
@@ -49,7 +73,7 @@ async fn orphan_after_its_reissue_was_presented_is_reuse() {
 
 #[tokio::test]
 async fn double_loss_orphan_from_another_client_is_reuse() {
-    let h = harness();
+    let h = spares();
     let t0 = double_loss(&h, Uuid::new_v4()).await;
     h.advance(mins(4));
 
@@ -64,7 +88,7 @@ async fn double_loss_orphan_from_another_client_is_reuse() {
 
 #[tokio::test]
 async fn double_loss_orphan_from_another_browser_is_reuse() {
-    let h = harness();
+    let h = spares();
     let t0 = double_loss(&h, Uuid::new_v4()).await;
     assert_eq!(
         rejected(h.guard.authenticate(&t0, &attacker()).await.unwrap()),
@@ -75,7 +99,7 @@ async fn double_loss_orphan_from_another_browser_is_reuse() {
 
 #[tokio::test]
 async fn double_loss_beyond_the_reissue_window_is_reuse() {
-    let h = reissue_window(mins(3));
+    let h = spares_with(GuardConfig::builder().orphan_reissue_window(mins(3)));
     let t0 = double_loss(&h, Uuid::new_v4()).await;
     h.advance(mins(3));
     assert_eq!(
@@ -87,7 +111,7 @@ async fn double_loss_beyond_the_reissue_window_is_reuse() {
 
 #[tokio::test]
 async fn double_loss_within_the_reissue_window_is_reissued() {
-    let h = reissue_window(mins(5));
+    let h = spares_with(GuardConfig::builder().orphan_reissue_window(mins(5)));
     let t0 = double_loss(&h, Uuid::new_v4()).await;
     authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
         .rotated
@@ -97,7 +121,7 @@ async fn double_loss_within_the_reissue_window_is_reissued() {
 
 #[tokio::test]
 async fn fourth_reissue_within_the_limit_period_is_reuse() {
-    let h = harness();
+    let h = spares();
     // Reissues 1 and 2: t0's lost rotation and lost reissue.
     let t0 = double_loss(&h, Uuid::new_v4()).await;
     let z2 = authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
@@ -164,6 +188,9 @@ struct Hooked {
     inner: MemoryStore,
     old_binary_rows: bool,
     present_during_check: Mutex<Option<(TokenHash, OffsetDateTime)>>,
+    /// Holds every double-loss check until this many requests made it, so they all rotate
+    /// on the same unpresented reissue.
+    check_barrier: Option<tokio::sync::Barrier>,
 }
 
 impl Hooked {
@@ -208,7 +235,11 @@ impl SessionStore for Hooked {
             };
             self.inner.apply(&update).await?;
         }
-        self.inner.reissued_tokens_since(session_id, since).await
+        let count = self.inner.reissued_tokens_since(session_id, since).await;
+        if let Some(barrier) = &self.check_barrier {
+            barrier.wait().await;
+        }
+        count
     }
 
     async fn apply(&self, update: &SessionUpdate) -> Result<bool, crate::StoreError> {
@@ -247,7 +278,11 @@ fn hooked_guard(store: &Arc<Hooked>) -> (Guard<Arc<Hooked>>, ManualClock, Kinds)
     let clock = ManualClock::new(start());
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&events);
-    let guard = Guard::builder(Arc::clone(store), GuardConfig::default())
+    let config = GuardConfig::builder()
+        .orphan_reissue_limit(3, mins(60))
+        .build()
+        .unwrap();
+    let guard = Guard::builder(Arc::clone(store), config)
         .ip_intel(intel)
         .clock(clock.clone())
         .on_event(move |e: &SessionEvent| sink.lock().unwrap().push(e.kind))
@@ -304,4 +339,32 @@ async fn reissue_presented_between_check_and_rotation_is_reuse() {
     assert_eq!(kinds.iter().filter(|k| **k == EventKind::TokenReissued).count(), 1);
     assert_eq!(kinds.last(), Some(&EventKind::TokenReuse));
     assert_eq!(store.inner.session_count(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_double_loss_requests_rotate_once() {
+    let store = Arc::new(Hooked {
+        check_barrier: Some(tokio::sync::Barrier::new(3)),
+        ..Hooked::default()
+    });
+    let (guard, clock, events) = hooked_guard(&store);
+    let (t0, _) = hooked_double_loss(&guard, &clock).await;
+
+    // All three pass the double-loss check; one rotates, the others find it rotated.
+    let ctx = home();
+    let (a, b, c) = tokio::join!(
+        guard.authenticate(&t0, &ctx),
+        guard.authenticate(&t0, &ctx),
+        guard.authenticate(&t0, &ctx),
+    );
+    let rotated = [a, b, c]
+        .into_iter()
+        .filter_map(|outcome| authenticated(outcome.unwrap()).rotated)
+        .collect::<Vec<_>>();
+    assert_eq!(rotated.len(), 1);
+    let kinds = events.lock().unwrap().clone();
+    assert_eq!(kinds.iter().filter(|k| **k == EventKind::TokenReissued).count(), 2);
+    assert!(!kinds.contains(&EventKind::TokenReuse));
+    assert_eq!(store.inner.session_count(), 1);
+    authenticated(guard.authenticate(rotated[0].expose(), &home()).await.unwrap());
 }

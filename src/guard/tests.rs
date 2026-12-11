@@ -438,7 +438,13 @@ async fn orphans_are_reissued_late_by_default() {
 
 #[tokio::test]
 async fn orphaned_token_is_reissued_at_most_twice() {
-    let h = harness();
+    // Double-loss reissues are opt-in.
+    let h = harness_with(
+        GuardConfig::builder()
+            .orphan_reissue_limit(3, mins(60))
+            .build()
+            .unwrap(),
+    );
     let t0 = login(&h, Uuid::new_v4()).await;
     h.advance(mins(11));
     // An attacker holding t0 drops every successor to keep t0 alive.
