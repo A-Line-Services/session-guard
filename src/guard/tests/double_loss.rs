@@ -241,7 +241,9 @@ impl SessionStore for Hooked {
 }
 
 /// A guard over `store`; returns it with its clock and the recorded event kinds.
-fn hooked_guard(store: &Arc<Hooked>) -> (Guard<Arc<Hooked>>, ManualClock, Arc<Mutex<Vec<EventKind>>>) {
+type Kinds = Arc<Mutex<Vec<EventKind>>>;
+
+fn hooked_guard(store: &Arc<Hooked>) -> (Guard<Arc<Hooked>>, ManualClock, Kinds) {
     let clock = ManualClock::new(start());
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&events);

@@ -210,6 +210,12 @@ impl TokenState {
     }
 }
 
+/// Whether presenting the current token `token` should mark it used: its first use, or the first
+/// presentation of a reissue.
+fn unmarked_presentation(token: &crate::store::TokenRecord) -> bool {
+    token.first_used_at.is_none() || token.is_unpresented_reissue()
+}
+
 /// Why a token classified as reuse is not a second party after all. See `spare_reuse`.
 enum Spare {
     /// A parallel request that raced its own orphan's reissue.
@@ -388,22 +394,19 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             lookup,
             hash,
             subject,
-            mut state,
+            state,
         } = resolved;
         let session = &lookup.session;
         let fingerprint = self.fingerprint(ctx);
         let stale_token = TokenState::stale_token(&lookup, now);
-        let mut lost_reissue = None;
-        if state == TokenState::Reuse {
-            match self.spare_reuse(&lookup, &hash, &fingerprint, now).await? {
-                Some(Spare::Raced) => state = TokenState::RacedReissue,
-                Some(Spare::LostReissue(reissue)) => {
-                    state = TokenState::Orphaned;
-                    lost_reissue = Some(reissue);
-                }
-                None => {}
-            }
-        }
+        let (state, lost_reissue) = match state {
+            TokenState::Reuse => match self.spare_reuse(&lookup, &hash, &fingerprint, now).await? {
+                Some(Spare::Raced) => (TokenState::RacedReissue, None),
+                Some(Spare::LostReissue(reissue)) => (TokenState::Orphaned, Some(reissue)),
+                None => (state, None),
+            },
+            _ => (state, None),
+        };
 
         if state == TokenState::Reuse {
             self.revoke_for_reuse(session, ctx, stale_token).await?;
@@ -425,26 +428,8 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             return Ok(Outcome::Rejected(Rejection::StepUpRequired));
         } else if step_up {
             let enforced = config.step_up_policy == StepUpPolicy::Require && !shadow;
-            if enforced {
-                let mut update = SessionUpdate::touch(session.id, now);
-                update.step_up_required = Some(true);
-                let token = &lookup.token;
-                update.mark_used = (state == TokenState::Current
-                    && (token.first_used_at.is_none() || token.is_unpresented_reissue()))
-                .then_some(hash);
-                inner.store.apply(&update).await?;
-            }
-            // `apply` does not say whether the flag was already set, so racing requests each
-            // report it.
-            self.emit(
-                session.id,
-                &session.subject,
-                EventKind::StepUpRequired,
-                enforced,
-                ctx,
-                Some(&assessment),
-            )
-            .await;
+            self.flag_step_up(&lookup, hash, state, enforced, ctx, &assessment, now)
+                .await?;
             if enforced {
                 return Ok(Outcome::Rejected(Rejection::StepUpRequired));
             }
@@ -459,29 +444,23 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
         }
 
         let planned = self.plan_rotation(lookup.session.id, state, lookup.token.issued_at, hash, lost_reissue, now)?;
-        let new_token = match planned {
-            Some((rotation, token)) => {
-                update.rotation = Some(rotation);
-                Some(token)
-            }
-            None => None,
-        };
+        let new_token = planned.map(|(rotation, token)| {
+            update.rotation = Some(rotation);
+            token
+        });
         // A reissued token counts as used from the start, so the orphan it replaces turns into
         // reuse (bar one lost reissue, see `spare_reuse`), or a thief could keep a stolen token
         // alive by dropping every successor. Its first presentation is recorded, which tells a
         // lost reissue from one a client holds.
-        let token = &lookup.token;
         update.mark_used = match (state, &update.rotation) {
-            (TokenState::Current, _) if token.first_used_at.is_none() || token.is_unpresented_reissue() => {
-                Some(hash)
-            }
+            (TokenState::Current, _) if unmarked_presentation(&lookup.token) => Some(hash),
             (TokenState::Orphaned, Some(rotation)) => Some(rotation.new_token),
             _ => None,
         };
 
-        let stale = now - session.last_seen_at >= config.last_seen_write_interval;
+        let seen_due = now - session.last_seen_at >= config.last_seen_write_interval;
         let mut rotated = None;
-        if update.rotation.is_some() || update.mark_used.is_some() || update.baseline.is_some() || stale {
+        if update.rotation.is_some() || update.mark_used.is_some() || update.baseline.is_some() || seen_due {
             let did_rotate = inner.store.apply(&update).await?;
             if !did_rotate && lost_reissue.is_some() {
                 // The reissue was presented after `spare_reuse` looked: a client holds it.
@@ -512,6 +491,39 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             rotated,
             assessment,
         }))
+    }
+
+    /// Sets the step-up flag when `enforced`, and reports it.
+    #[allow(clippy::too_many_arguments, reason = "one request's facts")]
+    async fn flag_step_up(
+        &self,
+        lookup: &crate::store::TokenLookup,
+        hash: TokenHash,
+        state: TokenState,
+        enforced: bool,
+        ctx: &ClientContext,
+        assessment: &crate::risk::Assessment,
+        now: OffsetDateTime,
+    ) -> Result<(), GuardError> {
+        let session = &lookup.session;
+        if enforced {
+            let mut update = SessionUpdate::touch(session.id, now);
+            update.step_up_required = Some(true);
+            update.mark_used = (state == TokenState::Current && unmarked_presentation(&lookup.token)).then_some(hash);
+            self.inner.store.apply(&update).await?;
+        }
+        // `apply` does not say whether the flag was already set, so racing requests each
+        // report it.
+        self.emit(
+            session.id,
+            &session.subject,
+            EventKind::StepUpRequired,
+            enforced,
+            ctx,
+            Some(assessment),
+        )
+        .await;
+        Ok(())
     }
 
     /// Looks a token up without changing anything: no rotation, no `last_seen` write, no

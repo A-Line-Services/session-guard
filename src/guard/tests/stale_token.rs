@@ -63,7 +63,7 @@ async fn other_events_carry_no_stale_token() {
     let t0 = login(&h, user).await;
     h.guard.logout(&t0, &home()).await.unwrap();
     let events = h.events.lock().unwrap().clone();
-    assert!(!events.is_empty());
+    assert_ne!(events.len(), 0);
     assert!(events.iter().all(|e| e.stale_token.is_none()));
 }
 
