@@ -524,14 +524,21 @@ pub async fn last_use_is_tracked<St: SessionStore>(store: St) {
     store
         .apply(&SessionUpdate {
             mark_used: Some(second),
-            ..rotate(session.id, now + secs(2), rotation(second, Supersede::Exact(first), now))
+            ..rotate(
+                session.id,
+                now + secs(2),
+                rotation(second, Supersede::Exact(first), now),
+            )
         })
         .await
         .unwrap();
     let found = store.find_by_token(&second).await.unwrap().unwrap();
     assert_eq!(found.token.first_used_at, Some(now + secs(2)));
     assert_eq!(found.token.last_used_at, Some(now + secs(2)));
-    assert!(found.token.is_unpresented_reissue(), "a reissue is used but not presented");
+    assert!(
+        found.token.is_unpresented_reissue(),
+        "a reissue is used but not presented"
+    );
     if let Some(listed) = store.newer_used_tokens(&first).await.unwrap() {
         assert_eq!(listed.len(), 1);
         assert!(listed[0].is_unpresented_reissue());
@@ -588,7 +595,11 @@ pub async fn unpresented_reissue_supersede<St: SessionStore>(store: St) {
         store
             .apply(&SessionUpdate {
                 mark_used: Some(second),
-                ..rotate(session.id, now + secs(2), rotation(second, Supersede::Exact(first), now))
+                ..rotate(
+                    session.id,
+                    now + secs(2),
+                    rotation(second, Supersede::Exact(first), now)
+                )
             })
             .await
             .unwrap()
@@ -596,7 +607,10 @@ pub async fn unpresented_reissue_supersede<St: SessionStore>(store: St) {
     // Not the current token.
     assert!(!attempt(first, 3).await.0);
     let (rotated, third) = attempt(second, 4).await;
-    assert_eq!(rotated, tracked, "an unpresented reissue rotates where token use is tracked");
+    assert_eq!(
+        rotated, tracked,
+        "an unpresented reissue rotates where token use is tracked"
+    );
     if !tracked {
         return;
     }
@@ -612,7 +626,16 @@ pub async fn unpresented_reissue_supersede<St: SessionStore>(store: St) {
     assert!(presented.last_used_at > Some(presented.issued_at));
     assert!(!presented.is_unpresented_reissue());
     assert!(!attempt(third, 6).await.0);
-    assert!(store.find_by_token(&third).await.unwrap().unwrap().token.superseded_at.is_none());
+    assert!(
+        store
+            .find_by_token(&third)
+            .await
+            .unwrap()
+            .unwrap()
+            .token
+            .superseded_at
+            .is_none()
+    );
 }
 
 /// [`SessionStore::reissued_tokens_since`] counts the session's tokens marked used by the
@@ -634,7 +657,11 @@ pub async fn reissued_tokens_are_counted<St: SessionStore>(store: St) {
         store
             .apply(&SessionUpdate {
                 mark_used: reissue.then_some(token),
-                ..rotate(session.id, now + secs(offset), rotation(token, Supersede::Exact(previous), now))
+                ..rotate(
+                    session.id,
+                    now + secs(offset),
+                    rotation(token, Supersede::Exact(previous), now),
+                )
             })
             .await
             .unwrap();

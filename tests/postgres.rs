@@ -16,8 +16,8 @@ use session_guard::{
     TokenRecord, testing,
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
-use time::OffsetDateTime;
 use support::postgres_url;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Connects to the shared container, retrying while Postgres finishes starting up. The image

@@ -1650,5 +1650,5 @@ async fn sharded_stores_get_aligned_ids_and_tokens() {
 mod double_loss;
 mod dual_stack;
 mod orphan_burst;
-mod stale_token;
 mod same_network;
+mod stale_token;

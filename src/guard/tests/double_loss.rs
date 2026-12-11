@@ -168,12 +168,7 @@ async fn reissue_limit_is_configurable() {
 
 #[tokio::test]
 async fn reissues_outside_the_limit_period_do_not_count() {
-    let h = harness_with(
-        GuardConfig::builder()
-            .orphan_reissue_limit(1, mins(2))
-            .build()
-            .unwrap(),
-    );
+    let h = harness_with(GuardConfig::builder().orphan_reissue_limit(1, mins(2)).build().unwrap());
     let t0 = double_loss(&h, Uuid::new_v4()).await;
     h.advance(mins(2));
     authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
@@ -225,7 +220,11 @@ impl SessionStore for Hooked {
             .map(|tokens| tokens.into_iter().map(|t| self.strip(t)).collect()))
     }
 
-    async fn reissued_tokens_since(&self, session_id: Uuid, since: OffsetDateTime) -> Result<Option<u32>, crate::StoreError> {
+    async fn reissued_tokens_since(
+        &self,
+        session_id: Uuid,
+        since: OffsetDateTime,
+    ) -> Result<Option<u32>, crate::StoreError> {
         // Runs after the guard read the reissue as unpresented, before it rotates.
         let present = self.present_during_check.lock().unwrap().take();
         if let Some((hash, at)) = present {

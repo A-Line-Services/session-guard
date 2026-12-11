@@ -24,7 +24,9 @@ async fn reuse_reports_how_long_ago_the_token_was_superseded() {
     h.advance(mins(2));
     rejected(h.guard.authenticate(&t0, &home()).await.unwrap());
 
-    let stale = hooked(&h, EventKind::TokenReuse).stale_token.expect("stale token facts");
+    let stale = hooked(&h, EventKind::TokenReuse)
+        .stale_token
+        .expect("stale token facts");
     assert_eq!(stale.superseded_for, mins(2));
     assert!(stale.successor_used);
 }
@@ -35,7 +37,9 @@ async fn orphan_reissue_reports_an_unused_successor() {
     let t0 = orphan(&h, Uuid::new_v4()).await;
     authenticated(h.guard.authenticate(&t0, &home()).await.unwrap());
 
-    let stale = hooked(&h, EventKind::TokenReissued).stale_token.expect("stale token facts");
+    let stale = hooked(&h, EventKind::TokenReissued)
+        .stale_token
+        .expect("stale token facts");
     assert_eq!(stale.superseded_for, mins(1));
     assert!(!stale.successor_used);
 }

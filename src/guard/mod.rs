@@ -203,10 +203,12 @@ enum TokenState {
 impl TokenState {
     /// Facts about a superseded token, for the reuse and reissue events.
     fn stale_token(lookup: &crate::store::TokenLookup, now: OffsetDateTime) -> Option<StaleToken> {
-        lookup
-            .token
-            .superseded_at
-            .map(|at| StaleToken::new(Duration::try_from(now - at).unwrap_or_default(), lookup.newer_token_used))
+        lookup.token.superseded_at.map(|at| {
+            StaleToken::new(
+                Duration::try_from(now - at).unwrap_or_default(),
+                lookup.newer_token_used,
+            )
+        })
     }
 }
 
@@ -288,8 +290,17 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             origin: Some(origin),
         };
         inner.store.insert_session(&record, &token.hash()).await?;
-        self.emit_with(record.id, &record.subject, EventKind::Login, true, ctx, None, client, None)
-            .await;
+        self.emit_with(
+            record.id,
+            &record.subject,
+            EventKind::Login,
+            true,
+            ctx,
+            None,
+            client,
+            None,
+        )
+        .await;
         Ok(NewSession {
             session_id: record.id,
             token: self.issue(&token, record.expires_at),
@@ -443,7 +454,14 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             }
         }
 
-        let planned = self.plan_rotation(lookup.session.id, state, lookup.token.issued_at, hash, lost_reissue, now)?;
+        let planned = self.plan_rotation(
+            lookup.session.id,
+            state,
+            lookup.token.issued_at,
+            hash,
+            lost_reissue,
+            now,
+        )?;
         let new_token = planned.map(|(rotation, token)| {
             update.rotation = Some(rotation);
             token
