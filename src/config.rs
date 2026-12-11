@@ -376,7 +376,8 @@ impl GuardConfigBuilder {
     ///
     /// Also bounds the reissue after a double loss (see
     /// [`orphan_reissue_limit`](Self::orphan_reissue_limit)): past the window that orphan is
-    /// reuse.
+    /// reuse. Without a window, double-loss reissues are possible until
+    /// `rotation.reuse_detection` prunes the orphan.
     ///
     /// Zero never reissues: a client that loses a single rotation response is signed out.
     pub fn orphan_reissue_window(mut self, window: Duration) -> Self {
@@ -390,6 +391,16 @@ impl GuardConfigBuilder {
     /// (each orphan reissue counts) and the reissue was never presented, the guard reissues
     /// again; otherwise the orphan is reuse and the session is revoked. Needs a store that
     /// tracks token use ([`SessionStore::reissued_tokens_since`](crate::SessionStore::reissued_tokens_since)).
+    /// The store rechecks that the reissue is unpresented when it rotates, so a client that
+    /// presents it in the meantime turns the orphan into reuse. Tokens written by versions
+    /// that did not record presentation count as presented.
+    ///
+    /// A double-loss reissue leaves the orphan with a second used newer token, so losing that
+    /// reply too (a third loss) is always reuse. Each double loss takes two reissues (the
+    /// orphan's and the one after it), so the default allows about one per hour. How long an
+    /// orphan stays eligible is bounded by
+    /// [`orphan_reissue_window`](Self::orphan_reissue_window), or by `rotation.reuse_detection`
+    /// when that is off (the default).
     ///
     /// Default 3 per hour. `max` zero turns the double-loss reissue off. `per` must not be zero.
     pub fn orphan_reissue_limit(mut self, max: u32, per: Duration) -> Self {

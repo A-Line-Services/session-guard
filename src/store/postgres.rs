@@ -97,10 +97,11 @@ impl PgStore {
         update: &SessionUpdate,
         rotation: &super::Rotation,
     ) -> Result<bool, sqlx::Error> {
-        let (exact, issued_before) = match rotation.supersede {
-            Supersede::Exact(hash) => (Some(hash.as_bytes().to_vec()), None),
-            Supersede::CurrentIssuedBefore(at) => (None, Some(at)),
-            Supersede::Current => (None, None),
+        let (exact, issued_before, unpresented) = match rotation.supersede {
+            Supersede::Exact(hash) => (Some(hash.as_bytes().to_vec()), None, false),
+            Supersede::CurrentIssuedBefore(at) => (None, Some(at), false),
+            Supersede::Current => (None, None, false),
+            Supersede::UnpresentedReissue(hash) => (Some(hash.as_bytes().to_vec()), None, true),
         };
         // The row lock on the current token makes concurrent callers wait; they re-check the
         // condition against the committed row and find it superseded.
@@ -109,12 +110,14 @@ impl PgStore {
              WHERE session_id = $1 AND superseded_at IS NULL
                AND ($3::bytea IS NULL OR hash = $3)
                AND ($4::timestamptz IS NULL OR issued_at < $4)
+               AND (NOT $5 OR (first_used_at = issued_at AND last_used_at = issued_at))
              RETURNING hash",
         )
         .bind(update.session_id)
         .bind(update.now)
         .bind(exact)
         .bind(issued_before)
+        .bind(unpresented)
         .fetch_optional(&mut **tx)
         .await?;
         let Some(superseded) = superseded else {
@@ -163,13 +166,14 @@ impl PgStore {
         if let Some(hash) = update.mark_used {
             sqlx::query(
                 "UPDATE session_guard_tokens SET first_used_at = COALESCE(first_used_at, $3),
-                     last_used_at = CASE WHEN $4 THEN last_used_at ELSE $3 END
+                     last_used_at = CASE WHEN $4 THEN $3 ELSE GREATEST($3, issued_at + interval '1 microsecond') END
                  WHERE hash = $1 AND session_id = $2",
             )
             .bind(&hash.as_bytes()[..])
             .bind(update.session_id)
             .bind(update.now)
-            // A token marked by the update that issued it is a reissue: used, but not presented.
+            // A reissue is marked at its own `issued_at`; any later mark is a presentation and
+            // must not look like one, even with a clock that has not moved.
             .bind(rotated && update.rotation.is_some_and(|r| r.new_token == hash))
             .execute(&mut **tx)
             .await?;

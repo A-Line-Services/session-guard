@@ -1,8 +1,16 @@
 -- session-guard: token use and stale-token facts
 
--- When the guard last recorded a presentation of the token; NULL until its first use, and for
--- tokens used before this column existed.
+-- When the guard last marked the token used. A reissue is marked by the request that issues it,
+-- at its issued_at; a presentation always sets a later time, so last_used_at = issued_at means no
+-- client has presented the reissue yet. NULL means unknown and counts
+-- as presented: never used, or written by a binary without this column (during a rolling
+-- upgrade every older instance leaves it NULL).
 ALTER TABLE session_guard_tokens ADD COLUMN last_used_at timestamptz NULL;
+
+-- Tokens a client presented before this column existed. Reissues (first_used_at = issued_at)
+-- stay NULL: copying their first_used_at would make them look unpresented.
+UPDATE session_guard_tokens SET last_used_at = first_used_at
+WHERE first_used_at IS NOT NULL AND first_used_at <> issued_at;
 
 -- How long ago a presented stale token was superseded and whether its successor was used, on
 -- token_reuse and token_reissued events.

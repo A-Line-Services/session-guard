@@ -57,6 +57,7 @@ macro_rules! store_conformance {
             mark_used_sets_once,
             mark_used_reaches_the_rotated_token,
             last_use_is_tracked,
+            unpresented_reissue_supersede,
             reissued_tokens_are_counted,
             none_fields_are_preserved,
             prune_superseded_tokens,
@@ -504,9 +505,10 @@ pub async fn mark_used_sets_once<St: SessionStore>(store: St) {
     assert_eq!(found.session.last_seen_at, now + secs(9));
 }
 
-/// `mark_used` moves `last_used_at` on every call except the one naming the token its own
-/// rotation inserts (a reissue), also in [`SessionStore::newer_used_tokens`]. Skipped by stores
-/// that do not track it ([`SessionStore::reissued_tokens_since`] returns `None`).
+/// `mark_used` sets `last_used_at` to the update's `now` on every call, so a reissue (marked by
+/// the update whose rotation inserts it) keeps `last_used_at == issued_at` until a client
+/// presents it; also in [`SessionStore::newer_used_tokens`]. Skipped by stores that do not track
+/// it ([`SessionStore::reissued_tokens_since`] returns `None`).
 pub async fn last_use_is_tracked<St: SessionStore>(store: St) {
     let now = now_secs();
     let session = sample_session(now);
@@ -528,10 +530,11 @@ pub async fn last_use_is_tracked<St: SessionStore>(store: St) {
         .unwrap();
     let found = store.find_by_token(&second).await.unwrap().unwrap();
     assert_eq!(found.token.first_used_at, Some(now + secs(2)));
-    assert_eq!(found.token.last_used_at, None, "a reissue is used but not presented");
+    assert_eq!(found.token.last_used_at, Some(now + secs(2)));
+    assert!(found.token.is_unpresented_reissue(), "a reissue is used but not presented");
     if let Some(listed) = store.newer_used_tokens(&first).await.unwrap() {
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].last_used_at, None);
+        assert!(listed[0].is_unpresented_reissue());
     }
 
     store
@@ -544,10 +547,72 @@ pub async fn last_use_is_tracked<St: SessionStore>(store: St) {
     let found = store.find_by_token(&second).await.unwrap().unwrap();
     assert_eq!(found.token.first_used_at, Some(now + secs(2)));
     assert_eq!(found.token.last_used_at, Some(now + secs(7)));
+    assert!(!found.token.is_unpresented_reissue());
     if let Some(listed) = store.newer_used_tokens(&first).await.unwrap() {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].last_used_at, Some(now + secs(7)));
     }
+}
+
+/// [`Supersede::UnpresentedReissue`] rotates only while that exact token is current and still an
+/// unpresented reissue. Stores that do not track token use never rotate on it.
+pub async fn unpresented_reissue_supersede<St: SessionStore>(store: St) {
+    let now = now_secs();
+    let session = sample_session(now);
+    let first = random_hash();
+    store.insert_session(&session, &first).await.unwrap();
+    let tracked = store.reissued_tokens_since(session.id, now).await.unwrap().is_some();
+    let attempt = |current: TokenHash, at: i64| {
+        let store = &store;
+        async move {
+            let next = random_hash();
+            let rotated = store
+                .apply(&SessionUpdate {
+                    mark_used: Some(next),
+                    ..rotate(
+                        session.id,
+                        now + secs(at),
+                        rotation(next, Supersede::UnpresentedReissue(current), now),
+                    )
+                })
+                .await
+                .unwrap();
+            (rotated, next)
+        }
+    };
+
+    // Not a reissue.
+    assert!(!attempt(first, 1).await.0);
+    let second = random_hash();
+    assert!(
+        store
+            .apply(&SessionUpdate {
+                mark_used: Some(second),
+                ..rotate(session.id, now + secs(2), rotation(second, Supersede::Exact(first), now))
+            })
+            .await
+            .unwrap()
+    );
+    // Not the current token.
+    assert!(!attempt(first, 3).await.0);
+    let (rotated, third) = attempt(second, 4).await;
+    assert_eq!(rotated, tracked, "an unpresented reissue rotates where token use is tracked");
+    if !tracked {
+        return;
+    }
+    // Presented at the very instant it was issued: still a presentation.
+    store
+        .apply(&SessionUpdate {
+            mark_used: Some(third),
+            ..SessionUpdate::touch(session.id, now + secs(4))
+        })
+        .await
+        .unwrap();
+    let presented = store.find_by_token(&third).await.unwrap().unwrap().token;
+    assert!(presented.last_used_at > Some(presented.issued_at));
+    assert!(!presented.is_unpresented_reissue());
+    assert!(!attempt(third, 6).await.0);
+    assert!(store.find_by_token(&third).await.unwrap().unwrap().token.superseded_at.is_none());
 }
 
 /// [`SessionStore::reissued_tokens_since`] counts the session's tokens marked used by the

@@ -210,6 +210,14 @@ impl TokenState {
     }
 }
 
+/// Why a token classified as reuse is not a second party after all. See `spare_reuse`.
+enum Spare {
+    /// A parallel request that raced its own orphan's reissue.
+    Raced,
+    /// The orphan's reissue (this token) was lost too; reissue again in its place.
+    LostReissue(TokenHash),
+}
+
 /// A token resolved to a live session with a decodable subject.
 struct Resolved<S> {
     lookup: crate::store::TokenLookup,
@@ -326,12 +334,15 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
         state: TokenState,
         issued_at: OffsetDateTime,
         hash: TokenHash,
+        lost_reissue: Option<TokenHash>,
         now: OffsetDateTime,
     ) -> Result<Option<(Rotation, SessionToken)>, GuardError> {
         let config = &self.inner.config;
-        let supersede = match state {
-            TokenState::Current if issued_at <= now - config.rotation_interval => Supersede::Exact(hash),
-            TokenState::Orphaned => Supersede::CurrentIssuedBefore(now - config.rotation_grace),
+        let supersede = match (state, lost_reissue) {
+            (TokenState::Current, _) if issued_at <= now - config.rotation_interval => Supersede::Exact(hash),
+            // Rechecked by the store, so a client presenting the reissue meanwhile wins.
+            (TokenState::Orphaned, Some(reissue)) => Supersede::UnpresentedReissue(reissue),
+            (TokenState::Orphaned, None) => Supersede::CurrentIssuedBefore(now - config.rotation_grace),
             _ => return Ok(None),
         };
         let token = self.new_token(session_id)?;
@@ -382,10 +393,16 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
         let session = &lookup.session;
         let fingerprint = self.fingerprint(ctx);
         let stale_token = TokenState::stale_token(&lookup, now);
-        if state == TokenState::Reuse
-            && let Some(spared) = self.spare_reuse(&lookup, &hash, &fingerprint, now).await?
-        {
-            state = spared;
+        let mut lost_reissue = None;
+        if state == TokenState::Reuse {
+            match self.spare_reuse(&lookup, &hash, &fingerprint, now).await? {
+                Some(Spare::Raced) => state = TokenState::RacedReissue,
+                Some(Spare::LostReissue(reissue)) => {
+                    state = TokenState::Orphaned;
+                    lost_reissue = Some(reissue);
+                }
+                None => {}
+            }
         }
 
         if state == TokenState::Reuse {
@@ -411,8 +428,10 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             if enforced {
                 let mut update = SessionUpdate::touch(session.id, now);
                 update.step_up_required = Some(true);
-                update.mark_used =
-                    (state == TokenState::Current && lookup.token.first_used_at.is_none()).then_some(hash);
+                let token = &lookup.token;
+                update.mark_used = (state == TokenState::Current
+                    && (token.first_used_at.is_none() || token.is_unpresented_reissue()))
+                .then_some(hash);
                 inner.store.apply(&update).await?;
             }
             // `apply` does not say whether the flag was already set, so racing requests each
@@ -439,7 +458,8 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             }
         }
 
-        let new_token = match self.plan_rotation(lookup.session.id, state, lookup.token.issued_at, hash, now)? {
+        let planned = self.plan_rotation(lookup.session.id, state, lookup.token.issued_at, hash, lost_reissue, now)?;
+        let new_token = match planned {
             Some((rotation, token)) => {
                 update.rotation = Some(rotation);
                 Some(token)
@@ -451,9 +471,10 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
         // alive by dropping every successor. Its first presentation is recorded, which tells a
         // lost reissue from one a client holds.
         let token = &lookup.token;
-        let unpresented_reissue = token.first_used_at.is_some() && token.last_used_at.is_none();
         update.mark_used = match (state, &update.rotation) {
-            (TokenState::Current, _) if token.first_used_at.is_none() || unpresented_reissue => Some(hash),
+            (TokenState::Current, _) if token.first_used_at.is_none() || token.is_unpresented_reissue() => {
+                Some(hash)
+            }
             (TokenState::Orphaned, Some(rotation)) => Some(rotation.new_token),
             _ => None,
         };
@@ -462,6 +483,11 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
         let mut rotated = None;
         if update.rotation.is_some() || update.mark_used.is_some() || update.baseline.is_some() || stale {
             let did_rotate = inner.store.apply(&update).await?;
+            if !did_rotate && lost_reissue.is_some() {
+                // The reissue was presented after `spare_reuse` looked: a client holds it.
+                self.revoke_for_reuse(session, ctx, stale_token).await?;
+                return Ok(Outcome::Rejected(Rejection::Revoked));
+            }
             if did_rotate && let Some(token) = &new_token {
                 rotated = Some(self.issue(token, session.expires_at));
                 if state == TokenState::Orphaned {
@@ -830,11 +856,13 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
     /// family, and the only newer token ever used is the session's current one, reissued (used
     /// from the moment it was issued):
     ///
-    /// - [`RacedReissue`](TokenState::RacedReissue) when the reissue is no more than
-    ///   `rotation_grace` old: a parallel request that carried the orphan too.
-    /// - [`Orphaned`](TokenState::Orphaned), to reissue again, when no client has presented the
-    ///   reissue since (its reply was lost as well), the orphan is within
-    ///   `orphan_reissue_window` and the session is under `orphan_reissue_limit`.
+    /// - [`Spare::Raced`] when the reissue is no more than `rotation_grace` old: a parallel
+    ///   request that carried the orphan too.
+    /// - [`Spare::LostReissue`], to reissue again, when no client has presented the reissue
+    ///   since ([`is_unpresented_reissue`](crate::store::TokenRecord::is_unpresented_reissue):
+    ///   its reply was lost as well), the orphan is within `orphan_reissue_window` and the
+    ///   session is under `orphan_reissue_limit`. The rotation rechecks the reissue in the
+    ///   store, so one presented in between still makes this reuse.
     ///
     /// A replay from elsewhere, or of a token whose successor a client did use, stays reuse.
     async fn spare_reuse(
@@ -843,7 +871,7 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
         hash: &TokenHash,
         fingerprint: &Fingerprint,
         now: OffsetDateTime,
-    ) -> Result<Option<TokenState>, GuardError> {
+    ) -> Result<Option<Spare>, GuardError> {
         let config = &self.inner.config;
         let baseline = &lookup.session.baseline;
         let known = &baseline.fingerprint;
@@ -866,10 +894,10 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             return Ok(None);
         }
         if now - successor.issued_at <= config.rotation_grace {
-            return Ok(Some(TokenState::RacedReissue));
+            return Ok(Some(Spare::Raced));
         }
         let (max, per) = config.orphan_reissue_limit;
-        if successor.last_used_at.is_some() || max == 0 || self.orphan_too_old(lookup, now) {
+        if !successor.is_unpresented_reissue() || max == 0 || self.orphan_too_old(lookup, now) {
             return Ok(None);
         }
         let reissues = self
@@ -878,7 +906,7 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             .reissued_tokens_since(lookup.session.id, now - per)
             .await?;
         Ok(match reissues {
-            Some(count) if count < max => Some(TokenState::Orphaned),
+            Some(count) if count < max => Some(Spare::LostReissue(successor.hash)),
             _ => None,
         })
     }

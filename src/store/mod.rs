@@ -80,12 +80,27 @@ pub struct TokenRecord {
     pub first_used_at: Option<OffsetDateTime>,
     /// When a newer token replaced it. `None` for the session's current token.
     pub superseded_at: Option<OffsetDateTime>,
-    /// When a client last presented it: [`SessionUpdate::mark_used`] sets it, except for a
-    /// reissue (the token the same update's rotation inserts), which is used but not presented.
-    /// The guard marks a reissued token again on its first presentation, so `None` with
-    /// `first_used_at` set means a reissue no client holds yet. Stores that do not track it
-    /// report `first_used_at` here, so the guard never treats a reissue as unpresented.
+    /// When it was last marked used. A reissue is marked by the update whose rotation inserts
+    /// it, so it starts at `issued_at`; every other [`SessionUpdate::mark_used`] is a
+    /// presentation and sets it to the update's `now`, but strictly after `issued_at` (one
+    /// microsecond after it if `now` is not later). So `last_used_at == issued_at` holds exactly
+    /// until a client presents the reissue (see
+    /// [`is_unpresented_reissue`](Self::is_unpresented_reissue)).
+    ///
+    /// `None` means unknown, and counts as presented: a token never used, one used before this
+    /// field existed, one written by a binary that does not set it (during a rolling upgrade),
+    /// or one from a store that does not track it.
     pub last_used_at: Option<OffsetDateTime>,
+}
+
+impl TokenRecord {
+    /// Whether this is a reissue no client has presented yet: marked used when issued
+    /// (`first_used_at == issued_at`) and never since (`last_used_at == issued_at`). Rows without
+    /// `last_used_at` (older binaries, stores that do not track it) never qualify, so the guard
+    /// only spares a double-loss orphan on positive evidence that its reissue was lost.
+    pub fn is_unpresented_reissue(&self) -> bool {
+        self.first_used_at == Some(self.issued_at) && self.last_used_at == Some(self.issued_at)
+    }
 }
 
 /// Result of [`SessionStore::find_by_token`].
@@ -111,6 +126,12 @@ pub enum Supersede {
     CurrentIssuedBefore(OffsetDateTime),
     /// Whatever token is current.
     Current,
+    /// Only if this exact token is current and still an unpresented reissue
+    /// ([`TokenRecord::is_unpresented_reissue`]), checked atomically with the rotation. The guard
+    /// uses it to reissue a double-loss orphan; a client presenting the reissue in the meantime
+    /// makes it fail, and the orphan counts as reuse. Stores that do not track `last_used_at`
+    /// must never let it hold.
+    UnpresentedReissue(TokenHash),
 }
 
 /// What an event claim is deduplicated by. See [`SessionStore::claim_event`].
@@ -141,8 +162,9 @@ pub struct SessionUpdate {
     pub session_id: Uuid,
     /// The request time; `last_seen_at` becomes this.
     pub now: OffsetDateTime,
-    /// Set this token's `first_used_at` to `now` if it is still unset, and its
-    /// `last_used_at` to `now` unless it is the token this update's rotation inserts.
+    /// Set this token's `first_used_at` to `now` if it is still unset, and its `last_used_at`
+    /// to `now`: exactly `now` for the token this update's rotation inserts, otherwise no
+    /// earlier than one microsecond after the token's `issued_at`.
     pub mark_used: Option<TokenHash>,
     /// Replace the baseline.
     pub baseline: Option<Baseline>,
@@ -230,8 +252,8 @@ pub trait SessionStore: Send + Sync + 'static {
     /// 1. If `rotation` is set and its [`Supersede`] condition holds for the current token:
     ///    supersede it, insert the new token as current, prune old superseded tokens.
     /// 2. If `mark_used` belongs to the session, set its `first_used_at` (if unset) and its
-    ///    `last_used_at` to `now`. It may name the token step 1 just inserted (a reissue):
-    ///    that one gets `first_used_at` only.
+    ///    `last_used_at` to `now` (at least `issued_at` plus one microsecond). It may name the
+    ///    token step 1 just inserted (a reissue), which then has both equal to its `issued_at`.
     /// 3. Set `last_seen_at = now` and every `Some` field.
     ///
     /// A session must never have more than one current token. Returns whether the rotation

@@ -73,6 +73,7 @@ impl State {
                 Supersede::Exact(hash) => current.hash == hash,
                 Supersede::CurrentIssuedBefore(cutoff) => current.issued_at < cutoff,
                 Supersede::Current => true,
+                Supersede::UnpresentedReissue(hash) => current.hash == hash && current.is_unpresented_reissue(),
             };
             if holds && !self.token_index.contains_key(&rotation.new_token) {
                 current.superseded_at = Some(now);
@@ -100,11 +101,14 @@ impl State {
             && let Some(token) = entry.tokens.iter_mut().find(|t| t.hash == hash)
         {
             token.first_used_at.get_or_insert(now);
-            // A token marked by the update that issued it is a reissue: used, but not presented.
+            // A reissue is marked at its own `issued_at`; any later mark is a presentation and
+            // must not look like one, even with a clock that has not moved.
             let reissued = rotated && update.rotation.is_some_and(|r| r.new_token == hash);
-            if !reissued {
-                token.last_used_at = Some(now);
-            }
+            token.last_used_at = Some(if reissued {
+                now
+            } else {
+                now.max(token.issued_at + time::Duration::MICROSECOND)
+            });
         }
         let record = &mut entry.record;
         record.last_seen_at = now;

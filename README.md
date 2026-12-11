@@ -432,12 +432,14 @@ This gives the presenter a fresh token without proof that it is the legitimate c
 The request is scored with `orphaned_token` (25) on top of the fingerprint checks, so a thief who replays an orphan first only gets a session if its fingerprint matches closely enough to stay below 40.
 The fresh token counts as used from the start, so presenting the orphan again is reuse and revokes the session.
 One exception covers a double loss, where the reply with the reissue is lost too: if the orphan comes back from the baseline's network with the same browser and OS, no client has presented the reissue, and the session had fewer than `orphan_reissue_limit` reissues (3 per hour by default), it is reissued once more.
+The store rechecks that the reissue is still unpresented when it rotates, so a client presenting it in the meantime turns the orphan into reuse; tokens written by older versions count as presented.
+That second reissue leaves a second used newer token, so a third loss in a row is always reuse. Each double loss takes two reissues, so the default limit allows about one per hour. Without `orphan_reissue_window`, an orphan stays eligible until `rotation.reuse_detection` prunes it.
 A thief who holds the orphan and shares the victim's network and browser could use that once; the victim's next request then turns into reuse.
 The victim's next request presents a superseded token whose successor was used, which also revokes the session, so the thief's access lasts until the victim returns.
 `orphan_reissue_window` bounds how old a reissued orphan can be. Older orphans are rejected as `not_authenticated` and the session is left untouched, so whoever holds the successor keeps it.
 A zero window never reissues, so a client that loses a single rotation response is signed out.
 The cost of a window: a phone that lost a response while backgrounded and returns hours later is logged out.
-Without a window, a client that loses two rotation responses in a row is logged out.
+Without a window, a client that loses three rotation responses in a row is logged out.
 
 ### CSRF
 

@@ -156,3 +156,150 @@ async fn reissues_outside_the_limit_period_do_not_count() {
         .rotated
         .expect("the earlier reissue fell out of the limit period");
 }
+
+/// A [`MemoryStore`] that can pose as rows an older binary wrote (no `last_used_at`), and can
+/// present a token between the guard's double-loss check and its rotation.
+#[derive(Default)]
+struct Hooked {
+    inner: MemoryStore,
+    old_binary_rows: bool,
+    present_during_check: Mutex<Option<(TokenHash, OffsetDateTime)>>,
+}
+
+impl Hooked {
+    fn strip(&self, mut token: crate::store::TokenRecord) -> crate::store::TokenRecord {
+        if self.old_binary_rows {
+            token.last_used_at = None;
+        }
+        token
+    }
+}
+
+impl SessionStore for Hooked {
+    async fn insert_session(&self, session: &SessionRecord, token: &TokenHash) -> Result<(), crate::StoreError> {
+        self.inner.insert_session(session, token).await
+    }
+
+    async fn find_by_token(&self, token: &TokenHash) -> Result<Option<crate::store::TokenLookup>, crate::StoreError> {
+        Ok(self.inner.find_by_token(token).await?.map(|mut lookup| {
+            lookup.token = self.strip(lookup.token);
+            lookup
+        }))
+    }
+
+    async fn newer_used_tokens(
+        &self,
+        token: &TokenHash,
+    ) -> Result<Option<Vec<crate::store::TokenRecord>>, crate::StoreError> {
+        Ok(self
+            .inner
+            .newer_used_tokens(token)
+            .await?
+            .map(|tokens| tokens.into_iter().map(|t| self.strip(t)).collect()))
+    }
+
+    async fn reissued_tokens_since(&self, session_id: Uuid, since: OffsetDateTime) -> Result<Option<u32>, crate::StoreError> {
+        // Runs after the guard read the reissue as unpresented, before it rotates.
+        let present = self.present_during_check.lock().unwrap().take();
+        if let Some((hash, at)) = present {
+            let update = SessionUpdate {
+                mark_used: Some(hash),
+                ..SessionUpdate::touch(session_id, at)
+            };
+            self.inner.apply(&update).await?;
+        }
+        self.inner.reissued_tokens_since(session_id, since).await
+    }
+
+    async fn apply(&self, update: &SessionUpdate) -> Result<bool, crate::StoreError> {
+        self.inner.apply(update).await
+    }
+
+    async fn delete_session(&self, session_id: Uuid) -> Result<bool, crate::StoreError> {
+        self.inner.delete_session(session_id).await
+    }
+
+    async fn delete_subject_sessions(&self, subject: &str) -> Result<Vec<Uuid>, crate::StoreError> {
+        self.inner.delete_subject_sessions(subject).await
+    }
+
+    async fn list_subject_sessions(&self, subject: &str) -> Result<Vec<SessionRecord>, crate::StoreError> {
+        self.inner.list_subject_sessions(subject).await
+    }
+
+    async fn delete_expired(&self, now: OffsetDateTime, idle_cutoff: OffsetDateTime) -> Result<u64, crate::StoreError> {
+        self.inner.delete_expired(now, idle_cutoff).await
+    }
+
+    async fn record_event(&self, event: &SessionEvent) -> Result<(), crate::StoreError> {
+        self.inner.record_event(event).await
+    }
+
+    async fn delete_events_before(&self, cutoff: OffsetDateTime) -> Result<u64, crate::StoreError> {
+        self.inner.delete_events_before(cutoff).await
+    }
+}
+
+/// A guard over `store`; returns it with its clock and the recorded event kinds.
+fn hooked_guard(store: &Arc<Hooked>) -> (Guard<Arc<Hooked>>, ManualClock, Arc<Mutex<Vec<EventKind>>>) {
+    let clock = ManualClock::new(start());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let guard = Guard::builder(Arc::clone(store), GuardConfig::default())
+        .ip_intel(intel)
+        .clock(clock.clone())
+        .on_event(move |e: &SessionEvent| sink.lock().unwrap().push(e.kind))
+        .build();
+    (guard, clock, events)
+}
+
+/// Logs in, loses the rotation reply and the reissue reply; returns the orphan and the lost
+/// reissue's hash, five minutes after the reissue.
+async fn hooked_double_loss(guard: &Guard<Arc<Hooked>>, clock: &ManualClock) -> (String, TokenHash) {
+    let t0 = guard.login(&Uuid::new_v4(), &home(), None).await.unwrap().token;
+    let t0 = t0.expose().to_owned();
+    clock.advance(mins(11));
+    authenticated(guard.authenticate(&t0, &home()).await.unwrap())
+        .rotated
+        .unwrap();
+    clock.advance(mins(1));
+    let reissue = authenticated(guard.authenticate(&t0, &home()).await.unwrap())
+        .rotated
+        .unwrap();
+    clock.advance(mins(5));
+    (t0, TokenHash::from_presented(reissue.expose()).unwrap())
+}
+
+#[tokio::test]
+async fn reissue_written_by_an_older_binary_counts_as_presented() {
+    let store = Arc::new(Hooked {
+        old_binary_rows: true,
+        ..Hooked::default()
+    });
+    let (guard, clock, events) = hooked_guard(&store);
+    let (t0, _) = hooked_double_loss(&guard, &clock).await;
+
+    // first_used_at set, last_used_at NULL: an older binary may have seen it presented.
+    assert_eq!(
+        rejected(guard.authenticate(&t0, &home()).await.unwrap()),
+        Rejection::Revoked
+    );
+    assert_eq!(events.lock().unwrap().last(), Some(&EventKind::TokenReuse));
+}
+
+#[tokio::test]
+async fn reissue_presented_between_check_and_rotation_is_reuse() {
+    let store = Arc::new(Hooked::default());
+    let (guard, clock, events) = hooked_guard(&store);
+    let (t0, reissue) = hooked_double_loss(&guard, &clock).await;
+    *store.present_during_check.lock().unwrap() = Some((reissue, clock.now()));
+
+    assert_eq!(
+        rejected(guard.authenticate(&t0, &home()).await.unwrap()),
+        Rejection::Revoked
+    );
+    let kinds = events.lock().unwrap().clone();
+    assert_eq!(kinds.iter().filter(|k| **k == EventKind::TokenReissued).count(), 1);
+    assert_eq!(kinds.last(), Some(&EventKind::TokenReuse));
+    assert_eq!(store.inner.session_count(), 0);
+}
