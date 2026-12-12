@@ -410,14 +410,7 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
         let session = &lookup.session;
         let fingerprint = self.fingerprint(ctx);
         let stale_token = TokenState::stale_token(&lookup, now);
-        let (state, lost_reissue) = match state {
-            TokenState::Reuse => match self.spare_reuse(&lookup, &hash, &fingerprint, now).await? {
-                Some(Spare::Raced) => (TokenState::RacedReissue, None),
-                Some(Spare::LostReissue(reissue)) => (TokenState::Orphaned, Some(reissue)),
-                None => (state, None),
-            },
-            _ => (state, None),
-        };
+        let (state, lost_reissue) = self.spare_state(state, &lookup, &hash, &fingerprint, now).await?;
 
         if state == TokenState::Reuse {
             self.revoke_for_reuse(session, ctx, stale_token).await?;
@@ -883,6 +876,26 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             Some(_) if !lookup.newer_token_used => TokenState::Orphaned,
             Some(_) => TokenState::Reuse,
         }
+    }
+
+    /// Turns a reused token into the state it is spared as (see `spare_reuse`), with the lost
+    /// reissue to replace when it is one; any other state passes through unchanged.
+    async fn spare_state(
+        &self,
+        state: TokenState,
+        lookup: &crate::store::TokenLookup,
+        hash: &TokenHash,
+        fingerprint: &Fingerprint,
+        now: OffsetDateTime,
+    ) -> Result<(TokenState, Option<TokenHash>), GuardError> {
+        if state != TokenState::Reuse {
+            return Ok((state, None));
+        }
+        Ok(match self.spare_reuse(lookup, hash, fingerprint, now).await? {
+            Some(Spare::Raced) => (TokenState::RacedReissue, None),
+            Some(Spare::LostReissue(reissue)) => (TokenState::Orphaned, Some(reissue)),
+            None => (state, None),
+        })
     }
 
     /// Whether a token classified as reuse is not a second party after all. Applies only when
