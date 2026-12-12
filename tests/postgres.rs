@@ -11,8 +11,8 @@ use std::{
 };
 
 use session_guard::{
-    ClaimScope, ClientContext, EventKind, Guard, GuardConfig, IpInfo, ManualClock, Outcome, PgStore, Rotation,
-    SessionEvent, SessionRecord, SessionStore, SessionUpdate, StoreError, Supersede, TokenHash, TokenLookup,
+    ClaimScope, ClientContext, Clock as _, EventKind, Guard, GuardConfig, IpInfo, ManualClock, Outcome, PgStore,
+    Rotation, SessionEvent, SessionRecord, SessionStore, SessionUpdate, StoreError, Supersede, TokenHash, TokenLookup,
     TokenRecord, testing,
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -266,11 +266,23 @@ async fn debug_does_not_leak_connection_details() {
     assert!(!debug.contains("password"), "{debug}");
 }
 
-/// A [`PgStore`] that holds every double-loss check until all parallel requests made it.
+/// A [`PgStore`] that holds every double-loss check until all parallel requests made it, and
+/// can present a token between the guard's double-loss check and its rotation.
 #[derive(Clone)]
 struct Gated {
     inner: PgStore,
     barrier: Arc<tokio::sync::Barrier>,
+    present_during_check: Arc<Mutex<Option<(TokenHash, OffsetDateTime)>>>,
+}
+
+impl Gated {
+    async fn new(parallel: usize) -> Self {
+        Self {
+            inner: store().await,
+            barrier: Arc::new(tokio::sync::Barrier::new(parallel)),
+            present_during_check: Arc::default(),
+        }
+    }
 }
 
 impl SessionStore for Gated {
@@ -287,6 +299,15 @@ impl SessionStore for Gated {
     }
 
     async fn reissued_tokens_since(&self, session_id: Uuid, since: OffsetDateTime) -> Result<Option<u32>, StoreError> {
+        // Runs after the guard read the reissue as unpresented, before it rotates.
+        let present = self.present_during_check.lock().unwrap().take();
+        if let Some((hash, at)) = present {
+            let update = SessionUpdate {
+                mark_used: Some(hash),
+                ..SessionUpdate::touch(session_id, at)
+            };
+            self.inner.apply(&update).await?;
+        }
         let count = self.inner.reissued_tokens_since(session_id, since).await;
         self.barrier.wait().await;
         count
@@ -339,13 +360,10 @@ fn rotated(outcome: Outcome<Uuid>) -> Option<String> {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn concurrent_double_loss_requests_rotate_once() {
-    const PARALLEL: usize = 4;
-    let store = Gated {
-        inner: store().await,
-        barrier: Arc::new(tokio::sync::Barrier::new(PARALLEL)),
-    };
+type Kinds = Arc<Mutex<Vec<EventKind>>>;
+
+/// A double-loss guard over `store`; returns it with its clock and the recorded event kinds.
+fn gated_guard(store: Gated) -> (Guard<Gated>, ManualClock, Kinds) {
     let clock = ManualClock::new(testing::now_secs());
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&events);
@@ -358,14 +376,31 @@ async fn concurrent_double_loss_requests_rotate_once() {
         .clock(clock.clone())
         .on_event(move |e: &SessionEvent| sink.lock().unwrap().push(e.kind))
         .build();
+    (guard, clock, events)
+}
+
+/// Logs in and loses the rotation reply; returns the orphan, a minute after the rotation.
+async fn orphan(guard: &Guard<Gated>, clock: &ManualClock, ctx: &ClientContext) -> String {
+    let t0 = guard.login(&Uuid::new_v4(), ctx, None).await.unwrap().token;
+    let t0 = t0.expose().to_owned();
+    clock.advance(Duration::from_mins(11));
+    rotated(guard.authenticate(&t0, ctx).await.unwrap()).unwrap();
+    clock.advance(Duration::from_mins(1));
+    t0
+}
+
+fn revoked(outcome: &Outcome<Uuid>) -> bool {
+    matches!(outcome, Outcome::Rejected(session_guard::Rejection::Revoked))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_double_loss_requests_rotate_once() {
+    const PARALLEL: usize = 4;
+    let (guard, clock, events) = gated_guard(Gated::new(PARALLEL).await);
     let ctx = chrome_on_windows();
 
     // Lose the rotation reply, then the orphan's reissue reply.
-    let t0 = guard.login(&Uuid::new_v4(), &ctx, None).await.unwrap().token;
-    let t0 = t0.expose().to_owned();
-    clock.advance(Duration::from_mins(11));
-    rotated(guard.authenticate(&t0, &ctx).await.unwrap()).unwrap();
-    clock.advance(Duration::from_mins(1));
+    let t0 = orphan(&guard, &clock, &ctx).await;
     rotated(guard.authenticate(&t0, &ctx).await.unwrap()).unwrap();
     clock.advance(Duration::from_mins(5));
 
@@ -385,4 +420,39 @@ async fn concurrent_double_loss_requests_rotate_once() {
     assert!(!kinds.contains(&EventKind::TokenReuse), "{kinds:?}");
     assert_eq!(kinds.iter().filter(|k| **k == EventKind::TokenReissued).count(), 2);
     rotated(guard.authenticate(&issued[0], &ctx).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reissue_presented_between_check_and_rotation_is_reuse() {
+    let store = Gated::new(1).await;
+    let (guard, clock, events) = gated_guard(store.clone());
+    let ctx = chrome_on_windows();
+    let t0 = orphan(&guard, &clock, &ctx).await;
+    let reissue = rotated(guard.authenticate(&t0, &ctx).await.unwrap()).unwrap();
+    clock.advance(Duration::from_mins(5));
+    let hash = TokenHash::from_presented(&reissue).unwrap();
+    *store.present_during_check.lock().unwrap() = Some((hash, clock.now()));
+
+    // The double-loss rotation finds the reissue presented and does not happen.
+    assert!(revoked(&guard.authenticate(&t0, &ctx).await.unwrap()));
+    let kinds = events.lock().unwrap().clone();
+    assert_eq!(kinds.iter().filter(|k| **k == EventKind::TokenReissued).count(), 1);
+    assert_eq!(kinds.last(), Some(&EventKind::TokenReuse));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unpresented_reissue_superseded_by_a_double_loss_reissue_is_reuse() {
+    let (guard, clock, events) = gated_guard(Gated::new(1).await);
+    let ctx = chrome_on_windows();
+    let t0 = orphan(&guard, &clock, &ctx).await;
+    // The client gets t2 for its orphan and holds it; a thief replays the stolen t0.
+    let t2 = rotated(guard.authenticate(&t0, &ctx).await.unwrap()).unwrap();
+    clock.advance(Duration::from_mins(1));
+    rotated(guard.authenticate(&t0, &ctx).await.unwrap()).expect("t2 reads as lost");
+    clock.advance(Duration::from_mins(1));
+
+    assert!(revoked(&guard.authenticate(&t2, &ctx).await.unwrap()));
+    let kinds = events.lock().unwrap().clone();
+    assert_eq!(kinds.iter().filter(|k| **k == EventKind::TokenReissued).count(), 2);
+    assert_eq!(kinds.last(), Some(&EventKind::TokenReuse));
 }

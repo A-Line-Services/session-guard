@@ -914,7 +914,9 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
     ///   with the same orphan reissued first is accepted like `Raced` (see
     ///   `client_holds_reissue`).
     ///
-    /// A replay from elsewhere, or of a token whose successor a client did use, stays reuse.
+    /// A replay from elsewhere, or of a token whose successor a client did use, stays reuse,
+    /// as does an unpresented reissue superseded by another double-loss reissue: a legit
+    /// double-loss orphan was itself presented, so this one proves a fork.
     async fn spare_reuse(
         &self,
         lookup: &crate::store::TokenLookup,
@@ -948,7 +950,10 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
         }
         let (max, per) = config.orphan_reissue_limit;
         let max_age = config.orphan_reissue_window.unwrap_or(config.rotation_interval);
+        // A legit double-loss orphan was presented (the rotation away from it marked it): an
+        // unpresented reissue superseded by another reissue means a second party has the orphan.
         if !successor.is_unpresented_reissue()
+            || lookup.token.is_unpresented_reissue()
             || max == 0
             || now - successor.issued_at > max_age
             || self.orphan_too_old(lookup, now)

@@ -499,3 +499,29 @@ async fn parallel_double_loss_on_a_store_that_cannot_list_newer_tokens_is_reuse(
     assert_eq!(events.lock().unwrap().last(), Some(&EventKind::TokenReuse));
     assert_eq!(store.inner.session_count(), 0);
 }
+
+/// A stolen orphan replayed after the legit client got its reissue: the thief's double-loss
+/// reissue supersedes the one the client holds, so the client presenting it proves a fork.
+#[tokio::test]
+async fn unpresented_reissue_superseded_by_a_double_loss_reissue_is_reuse() {
+    let h = spares();
+    let t0 = orphan(&h, Uuid::new_v4()).await;
+    // The client gets t2 for its orphan and holds it, unpresented.
+    let t2 = authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
+        .rotated
+        .unwrap();
+    h.advance(mins(1));
+    // A thief replays the stolen t0 from the same network and browser.
+    authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
+        .rotated
+        .expect("t2 reads as lost");
+    h.advance(mins(1));
+
+    assert_eq!(
+        rejected(h.guard.authenticate(t2.expose(), &home()).await.unwrap()),
+        Rejection::Revoked
+    );
+    assert_eq!(h.count(EventKind::TokenReissued), 2);
+    assert_eq!(h.count(EventKind::TokenReuse), 1);
+    assert_eq!(h.store.session_count(), 0);
+}
