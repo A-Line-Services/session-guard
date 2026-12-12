@@ -39,7 +39,10 @@ jobs:
       - name: Run ${{ matrix.target }}
         # install-action ships a musl cargo-fuzz, which would default --target to
         # musl (no sanitizer support there), so name the gnu target explicitly.
-        run: cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }} -- -max_total_time=300
+        run: |
+          # The corpus is not committed and libFuzzer will not create a directory it is given.
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }} -- -max_total_time=300
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v7
