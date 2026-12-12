@@ -35,6 +35,10 @@ pub enum ConfigError {
     /// Rotation grace must be shorter than the rotation interval.
     #[error("rotation grace must be shorter than the rotation interval")]
     GraceTooLong,
+    /// With orphan reissues on, the reissue limit's period must not exceed
+    /// `rotation.reuse_detection`: older reissues are pruned and would no longer count.
+    #[error("orphan_reissue_limit period must not exceed rotation.reuse_detection")]
+    ReissuePeriodTooLong,
     /// Thresholds must satisfy `0 < step_up <= revoke`.
     #[error("thresholds must satisfy 0 < step_up <= revoke")]
     InvalidThresholds,

@@ -123,6 +123,32 @@ pub struct SessionEvent {
     pub client: ClientSummary,
     /// When it happened.
     pub at: OffsetDateTime,
+    /// The presented token's history, on [`TokenReuse`](EventKind::TokenReuse) and
+    /// [`TokenReissued`](EventKind::TokenReissued); `None` on other kinds. Holds no personal
+    /// data, so the stored copy keeps it.
+    pub stale_token: Option<StaleToken>,
+}
+
+/// What the guard knew about a superseded token presented again: enough to tell a lost reply
+/// from a stolen token after the session is gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StaleToken {
+    /// Time since the presented token was superseded.
+    pub superseded_for: std::time::Duration,
+    /// Whether any token issued after it in the session was ever presented (or reissued, which
+    /// counts as used from issue).
+    pub successor_used: bool,
+}
+
+impl StaleToken {
+    /// Facts about a stale token.
+    pub const fn new(superseded_for: std::time::Duration, successor_used: bool) -> Self {
+        Self {
+            superseded_for,
+            successor_used,
+        }
+    }
 }
 
 impl SessionEvent {
@@ -294,6 +320,7 @@ mod tests {
             user_agent: None,
             client: ClientSummary::default(),
             at: OffsetDateTime::now_utc(),
+            stale_token: None,
         };
         assert_eq!(event.subject::<Uuid>(), Some(id));
         assert_eq!(event.subject::<i64>(), None);
