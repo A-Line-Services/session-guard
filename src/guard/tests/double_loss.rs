@@ -186,6 +186,12 @@ struct Hooked {
     /// Holds every double-loss check until this many requests made it, so they all rotate
     /// on the same unpresented reissue.
     check_barrier: Option<tokio::sync::Barrier>,
+    /// Deletes the session after the double-loss check, as a logout racing the request would.
+    delete_during_check: bool,
+    /// Once a double-loss check passed, answers `newer_used_tokens` with `None`, as a store
+    /// that cannot list them would.
+    blind_after_check: bool,
+    checked: std::sync::atomic::AtomicBool,
 }
 
 impl Hooked {
@@ -213,6 +219,9 @@ impl SessionStore for Hooked {
         &self,
         token: &TokenHash,
     ) -> Result<Option<Vec<crate::store::TokenRecord>>, crate::StoreError> {
+        if self.blind_after_check && self.checked.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
         Ok(self
             .inner
             .newer_used_tokens(token)
@@ -237,6 +246,10 @@ impl SessionStore for Hooked {
         let count = self.inner.reissued_tokens_since(session_id, since).await;
         if let Some(barrier) = &self.check_barrier {
             barrier.wait().await;
+        }
+        self.checked.store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.delete_during_check {
+            self.inner.delete_session(session_id).await?;
         }
         count
     }
@@ -366,4 +379,44 @@ async fn concurrent_double_loss_requests_rotate_once() {
     assert!(!kinds.contains(&EventKind::TokenReuse));
     assert_eq!(store.inner.session_count(), 1);
     authenticated(guard.authenticate(rotated[0].expose(), &home()).await.unwrap());
+}
+
+#[tokio::test]
+async fn session_deleted_between_check_and_rotation_rejects_the_orphan() {
+    let store = Arc::new(Hooked {
+        delete_during_check: true,
+        ..Hooked::default()
+    });
+    let (guard, clock, _) = hooked_guard(&store);
+    let (t0, _) = hooked_double_loss(&guard, &clock).await;
+
+    // The rotation finds no session and the lost reissue is gone: no token comes back.
+    assert_eq!(
+        rejected(guard.authenticate(&t0, &home()).await.unwrap()),
+        Rejection::Revoked
+    );
+    assert_eq!(store.inner.session_count(), 0);
+}
+
+#[tokio::test]
+async fn parallel_double_loss_on_a_store_that_cannot_list_newer_tokens_is_reuse() {
+    let store = Arc::new(Hooked {
+        check_barrier: Some(tokio::sync::Barrier::new(2)),
+        blind_after_check: true,
+        ..Hooked::default()
+    });
+    let (guard, clock, events) = hooked_guard(&store);
+    let (t0, _) = hooked_double_loss(&guard, &clock).await;
+
+    // One rotates; the other cannot tell a parallel rotation from a client holding the
+    // reissue, so it treats the orphan as reuse.
+    let ctx = home();
+    let (a, b) = tokio::join!(guard.authenticate(&t0, &ctx), guard.authenticate(&t0, &ctx));
+    let revoked = [a.unwrap(), b.unwrap()]
+        .into_iter()
+        .filter(|outcome| matches!(outcome, Outcome::Rejected(Rejection::Revoked)))
+        .count();
+    assert_eq!(revoked, 1);
+    assert_eq!(events.lock().unwrap().last(), Some(&EventKind::TokenReuse));
+    assert_eq!(store.inner.session_count(), 0);
 }
