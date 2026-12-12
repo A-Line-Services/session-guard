@@ -104,6 +104,77 @@ async fn migrated_is_idempotent() {
     PgStore::migrator().run(&pool).await.unwrap();
 }
 
+/// The token-use migration copies `first_used_at` into `last_used_at` only for tokens a client
+/// presented; reissues (`first_used_at = issued_at`) and unused tokens stay NULL (unknown).
+#[tokio::test(flavor = "multi_thread")]
+async fn token_use_migration_backfills_only_presented_tokens() {
+    let pool = pool().await;
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "DROP SCHEMA IF EXISTS session_guard_backfill CASCADE; CREATE SCHEMA session_guard_backfill; \
+         SET search_path TO session_guard_backfill",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    for sql in [
+        include_str!("../migrations/20261011000000_session_guard.sql"),
+        include_str!("../migrations/20261013000000_session_guard_0_2.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&mut *conn).await.unwrap();
+    }
+    let now = testing::now_secs();
+    let session = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO session_guard_sessions (id, subject, created_at, authenticated_at, last_seen_at, expires_at, \
+         baseline) VALUES ($1, 's', $2, $2, $2, $2, '{}')",
+    )
+    .bind(session)
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let (presented, reissue, unused) = (testing::random_hash(), testing::random_hash(), testing::random_hash());
+    let later = now + Duration::from_secs(30);
+    for (hash, first_used_at, superseded_at) in [
+        (presented, Some(later), Some(later)),
+        (reissue, Some(now), Some(later)),
+        (unused, None, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO session_guard_tokens (hash, session_id, issued_at, first_used_at, superseded_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&hash.as_bytes()[..])
+        .bind(session)
+        .bind(now)
+        .bind(first_used_at)
+        .bind(superseded_at)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql(include_str!("../migrations/20261211000000_session_guard_token_use.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let mut last_used = Vec::new();
+    for hash in [presented, reissue, unused] {
+        let at: Option<OffsetDateTime> =
+            sqlx::query_scalar("SELECT last_used_at FROM session_guard_tokens WHERE hash = $1")
+                .bind(&hash.as_bytes()[..])
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        last_used.push(at);
+    }
+    sqlx::raw_sql("DROP SCHEMA session_guard_backfill CASCADE; RESET search_path")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(last_used, [Some(later), None, None]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn claims_dedupe_across_store_instances() {
     let store = store().await;
