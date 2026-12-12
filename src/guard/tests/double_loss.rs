@@ -120,6 +120,85 @@ async fn double_loss_within_the_reissue_window_is_reissued() {
 }
 
 #[tokio::test]
+async fn double_loss_within_the_rotation_interval_is_reissued() {
+    let h = spares();
+    let t0 = double_loss(&h, Uuid::new_v4()).await;
+    // Without a window the reissue may be at most `rotation.interval` (10 minutes) old.
+    h.advance(mins(9));
+    authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
+        .rotated
+        .expect("reissued again");
+    assert_eq!(h.count(EventKind::TokenReuse), 0);
+}
+
+#[tokio::test]
+async fn double_loss_past_the_rotation_interval_is_reuse() {
+    let h = spares();
+    let t0 = double_loss(&h, Uuid::new_v4()).await;
+    h.advance(mins(9) + Duration::from_secs(1));
+    assert_eq!(
+        rejected(h.guard.authenticate(&t0, &home()).await.unwrap()),
+        Rejection::Revoked
+    );
+    assert_eq!(h.count(EventKind::TokenReuse), 1);
+    assert_eq!(h.store.session_count(), 0);
+}
+
+#[tokio::test]
+async fn reissue_window_replaces_the_rotation_interval_bound() {
+    let h = spares_with(GuardConfig::builder().orphan_reissue_window(mins(30)));
+    let t0 = double_loss(&h, Uuid::new_v4()).await;
+    h.advance(mins(19));
+    authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
+        .rotated
+        .expect("within the window");
+    assert_eq!(h.count(EventKind::TokenReuse), 0);
+}
+
+#[tokio::test]
+async fn double_loss_orphan_from_another_os_is_reuse() {
+    const CHROME_LINUX: &str =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    let h = spares();
+    let t0 = double_loss(&h, Uuid::new_v4()).await;
+    h.advance(mins(4));
+    // Same network and browser, other OS.
+    let other_os = ClientContext::new(ip("203.0.113.7"))
+        .with_user_agent(CHROME_LINUX)
+        .with_accept_language("en-US,en;q=0.9");
+    assert_eq!(
+        rejected(h.guard.authenticate(&t0, &other_os).await.unwrap()),
+        Rejection::Revoked
+    );
+    assert_eq!(h.count(EventKind::TokenReuse), 1);
+    assert_eq!(h.store.session_count(), 0);
+}
+
+#[tokio::test]
+async fn reissue_presented_by_a_clock_behind_instance_counts_as_presented() {
+    use crate::clock::Clock as _;
+    let h = spares();
+    let t0 = orphan(&h, Uuid::new_v4()).await;
+    let reissued = authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
+        .rotated
+        .unwrap();
+    let issued = h.clock.now();
+    // Another instance whose clock runs a minute behind serves the reissue.
+    h.clock.set(issued - mins(1));
+    authenticated(h.guard.authenticate(reissued.expose(), &home()).await.unwrap());
+    let hash = TokenHash::of(reissued.expose());
+    let token = h.store.find_by_token(&hash).await.unwrap().unwrap().token;
+    assert!(!token.is_unpresented_reissue());
+
+    h.clock.set(issued + mins(4));
+    assert_eq!(
+        rejected(h.guard.authenticate(&t0, &home()).await.unwrap()),
+        Rejection::Revoked
+    );
+    assert_eq!(h.count(EventKind::TokenReuse), 1);
+}
+
+#[tokio::test]
 async fn fourth_reissue_within_the_limit_period_is_reuse() {
     let h = spares();
     // Reissues 1 and 2: t0's lost rotation and lost reissue.

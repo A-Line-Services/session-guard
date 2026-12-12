@@ -907,8 +907,9 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
     ///   request that carried the orphan too.
     /// - [`Spare::LostReissue`], to reissue again, when no client has presented the reissue
     ///   since ([`is_unpresented_reissue`](crate::store::TokenRecord::is_unpresented_reissue):
-    ///   its reply was lost as well), the orphan is within `orphan_reissue_window` and the
-    ///   session is under `orphan_reissue_limit`. The rotation rechecks the reissue in the
+    ///   its reply was lost as well), the orphan and the reissue are within
+    ///   `orphan_reissue_window` (the reissue within `rotation_interval` when no window is set)
+    ///   and the session is under `orphan_reissue_limit`. The rotation rechecks the reissue in the
     ///   store, so one presented in between still makes this reuse; one a parallel request
     ///   with the same orphan reissued first is accepted like `Raced` (see
     ///   `client_holds_reissue`).
@@ -946,7 +947,12 @@ impl<St: SessionStore, S: Subject> Guard<St, S> {
             return Ok(Some(Spare::Raced));
         }
         let (max, per) = config.orphan_reissue_limit;
-        if !successor.is_unpresented_reissue() || max == 0 || self.orphan_too_old(lookup, now) {
+        let max_age = config.orphan_reissue_window.unwrap_or(config.rotation_interval);
+        if !successor.is_unpresented_reissue()
+            || max == 0
+            || now - successor.issued_at > max_age
+            || self.orphan_too_old(lookup, now)
+        {
             return Ok(None);
         }
         let reissues = self

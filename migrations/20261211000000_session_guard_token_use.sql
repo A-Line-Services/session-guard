@@ -5,7 +5,8 @@
 -- client has presented the reissue yet. NULL means unknown and counts as presented: never used,
 -- or written by a binary without this column. During a rolling upgrade older instances also
 -- present tokens without updating it, so a reissue they served still reads as unpresented: the
--- guard's double-loss reissue (orphan_reissue_limit) stays off until every instance is upgraded.
+-- guard's double-loss reissue (orphan_reissue_limit) stays off until every instance is upgraded,
+-- and must be set back to 0 before rolling back to an older version.
 ALTER TABLE session_guard_tokens ADD COLUMN last_used_at timestamptz NULL;
 
 -- Tokens a client presented before this column existed. Reissues (first_used_at = issued_at)
