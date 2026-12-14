@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-14
+
+### Breaking Changes
+
+- fix(guard)!: spare double-loss orphan tokens instead of revoking the session (opt-in) ([#42](https://github.com/A-Line-Services/session-guard/pull/42)) by @Arthurdw
+
+### Chores
+
+- ci: check semver against the PR's base ([#44](https://github.com/A-Line-Services/session-guard/pull/44)) by @Arthurdw
+- deps: update to latest versions ([#43](https://github.com/A-Line-Services/session-guard/pull/43)) by @Arthurdw
+
 ## [0.5.0] - 2026-12-03
 
 ### Chores
