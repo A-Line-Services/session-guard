@@ -100,6 +100,19 @@ type LogLine = (tracing::Level, std::collections::BTreeMap<String, String>);
 struct LogCapture(Arc<Mutex<Vec<LogLine>>>);
 
 impl LogCapture {
+    /// Captures this thread's log lines until the guard drops.
+    fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+        // With a single live dispatcher, tracing asks the registering thread's default whether
+        // it wants a log line, so a test on another thread reaching it first would cache it as
+        // unwanted for this capture too. A second one held open makes it ask every live one.
+        static HELD_OPEN: std::sync::LazyLock<tracing::Dispatch> =
+            std::sync::LazyLock::new(|| tracing::Dispatch::new(LogCapture::default()));
+        std::sync::LazyLock::force(&HELD_OPEN);
+        let logs = Self::default();
+        let guard = tracing::subscriber::set_default(logs.clone());
+        (logs, guard)
+    }
+
     /// The first `session event` log line of `kind`.
     fn session_event(&self, kind: EventKind) -> LogLine {
         self.0
@@ -148,10 +161,20 @@ impl tracing::Subscriber for LogCapture {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+#[test]
+fn capture_sees_a_log_line_another_thread_reached_first() {
+    fn log() {
+        tracing::warn!(kind = "probe");
+    }
+    let (logs, _default) = LogCapture::install();
+    std::thread::spawn(log).join().unwrap();
+    log();
+    assert_eq!(logs.0.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn reissue_logs_the_stale_token_at_info() {
-    let logs = LogCapture::default();
-    let _default = tracing::subscriber::set_default(logs.clone());
+    let (logs, _default) = LogCapture::install();
     let h = harness();
     let t0 = orphan(&h, Uuid::new_v4()).await;
     authenticated(h.guard.authenticate(&t0, &home()).await.unwrap());
@@ -164,8 +187,7 @@ async fn reissue_logs_the_stale_token_at_info() {
 
 #[tokio::test]
 async fn reuse_logs_the_stale_token_at_warn() {
-    let logs = LogCapture::default();
-    let _default = tracing::subscriber::set_default(logs.clone());
+    let (logs, _default) = LogCapture::install();
     let h = harness();
     let t0 = login(&h, Uuid::new_v4()).await;
     h.advance(mins(11));
