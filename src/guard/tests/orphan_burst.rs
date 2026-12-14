@@ -81,8 +81,13 @@ async fn concurrent_presentations_of_an_orphan_share_one_reissue() {
 async fn orphan_presented_after_the_reissue_grace_is_reuse() {
     let h = harness();
     let t0 = orphan(&h, Uuid::new_v4()).await;
-    authenticated(h.guard.authenticate(&t0, &home()).await.unwrap());
-    h.advance(secs(31));
+    let reissued = authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
+        .rotated
+        .expect("first orphan presentation is reissued");
+    h.advance(secs(1));
+    // The reissue reached the client: an unpresented one would be a double loss (`double_loss`).
+    authenticated(h.guard.authenticate(reissued.expose(), &home()).await.unwrap());
+    h.advance(secs(30));
     assert_eq!(
         rejected(h.guard.authenticate(&t0, &home()).await.unwrap()),
         Rejection::Revoked

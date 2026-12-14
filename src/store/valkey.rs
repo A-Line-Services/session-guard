@@ -19,7 +19,7 @@ use super::{
 use crate::{
     checks::Check,
     error::StoreError,
-    event::{ClientSummary, EventKind, SessionEvent, SessionOrigin},
+    event::{ClientSummary, EventKind, SessionEvent, SessionOrigin, StaleToken},
     fingerprint::Baseline,
     token::TokenHash,
 };
@@ -567,6 +567,8 @@ struct EventRow<'a> {
     client: &'a ClientSummary,
     #[serde(with = "crate::rfc3339")]
     at: OffsetDateTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_token: Option<&'a StaleToken>,
 }
 
 impl SessionStore for ValkeyStore {
@@ -652,6 +654,8 @@ impl SessionStore for ValkeyStore {
                 hash: *token,
                 issued_at: parse_time(issued)?,
                 first_used_at: parse_optional_time(used)?,
+                // Not tracked: counts as presented, so no reissue looks lost.
+                last_used_at: None,
                 superseded_at: parse_optional_time(superseded)?,
             },
             newer_token_used: newer == "1",
@@ -675,6 +679,7 @@ impl SessionStore for ValkeyStore {
                     hash: TokenHash::from_hex(hex).ok_or("valkey store: malformed token hash")?,
                     issued_at: parse_time(issued)?,
                     first_used_at: parse_optional_time(used)?,
+                    last_used_at: None,
                     superseded_at: parse_optional_time(superseded)?,
                 })
             })
@@ -691,21 +696,21 @@ impl SessionStore for ValkeyStore {
         }
         let bucket = session_bucket(update.session_id);
         let sid = update.session_id.to_string();
-        let (mode, mode_arg, new_token, prune) = match &update.rotation {
+        let condition = |rotation: &super::Rotation| match rotation.supersede {
+            Supersede::Exact(hash) => Some(("exact", hash.to_hex())),
+            Supersede::CurrentIssuedBefore(at) => Some(("before", micros(at))),
+            Supersede::Current => Some(("current", String::new())),
+            // Token presentation is not tracked here, so no reissue is known to be unpresented.
+            Supersede::UnpresentedReissue(_) => None,
+        };
+        let (mode, mode_arg, new_token, prune) = match update.rotation.as_ref().and_then(|r| Some((r, condition(r)?))) {
             None => ("", String::new(), String::new(), String::new()),
-            Some(rotation) => {
-                let (mode, arg) = match rotation.supersede {
-                    Supersede::Exact(hash) => ("exact", hash.to_hex()),
-                    Supersede::CurrentIssuedBefore(at) => ("before", micros(at)),
-                    Supersede::Current => ("current", String::new()),
-                };
-                (
-                    mode,
-                    arg,
-                    rotation.new_token.to_hex(),
-                    micros(rotation.prune_superseded_before),
-                )
-            }
+            Some((rotation, (mode, arg))) => (
+                mode,
+                arg,
+                rotation.new_token.to_hex(),
+                micros(rotation.prune_superseded_before),
+            ),
         };
         let baseline = match &update.baseline {
             Some(baseline) => serde_json::to_string(baseline)?,
@@ -859,6 +864,7 @@ impl SessionStore for ValkeyStore {
             user_agent: event.user_agent.as_deref(),
             client: &event.client,
             at: event.at,
+            stale_token: event.stale_token.as_ref(),
         };
         let _added: i64 = redis::cmd("ZADD")
             .arg(self.plain_key(session_bucket(event.session_id), "e"))

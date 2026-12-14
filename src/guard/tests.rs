@@ -437,8 +437,14 @@ async fn orphans_are_reissued_late_by_default() {
 }
 
 #[tokio::test]
-async fn orphaned_token_is_reissued_only_once() {
-    let h = harness();
+async fn orphaned_token_is_reissued_at_most_twice() {
+    // Double-loss reissues are opt-in.
+    let h = harness_with(
+        GuardConfig::builder()
+            .orphan_reissue_limit(3, mins(60))
+            .build()
+            .unwrap(),
+    );
     let t0 = login(&h, Uuid::new_v4()).await;
     h.advance(mins(11));
     // An attacker holding t0 drops every successor to keep t0 alive.
@@ -449,16 +455,22 @@ async fn orphaned_token_is_reissued_only_once() {
     let _t2 = authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
         .rotated
         .unwrap();
+    // Past the reissued token's grace with t2 never presented: a lost reissue reply looks the
+    // same, so t0 gets one more reissue (see `double_loss`).
+    h.advance(mins(1));
+    let _t3 = authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
+        .rotated
+        .unwrap();
 
-    // Past the reissued token's grace, so not a parallel request racing the reissue (see
-    // `orphan_burst`): the orphan is reuse.
+    // Two reissues of t0 are in use now, so not a parallel request racing the reissue (see
+    // `orphan_burst`) nor a lost reply: the orphan is reuse.
     h.advance(mins(1));
     assert_eq!(
         rejected(h.guard.authenticate(&t0, &home()).await.unwrap()),
         Rejection::Revoked
     );
     assert_eq!(h.store.session_count(), 0);
-    assert_eq!(h.count(EventKind::TokenReissued), 1);
+    assert_eq!(h.count(EventKind::TokenReissued), 2);
     assert_eq!(h.count(EventKind::TokenReuse), 1);
 }
 
@@ -1635,6 +1647,8 @@ async fn sharded_stores_get_aligned_ids_and_tokens() {
     assert_eq!(store.misaligned().len(), 0);
 }
 
+mod double_loss;
 mod dual_stack;
 mod orphan_burst;
 mod same_network;
+mod stale_token;

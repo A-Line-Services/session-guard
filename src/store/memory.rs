@@ -73,6 +73,7 @@ impl State {
                 Supersede::Exact(hash) => current.hash == hash,
                 Supersede::CurrentIssuedBefore(cutoff) => current.issued_at < cutoff,
                 Supersede::Current => true,
+                Supersede::UnpresentedReissue(hash) => current.hash == hash && current.is_unpresented_reissue(),
             };
             if holds && !self.token_index.contains_key(&rotation.new_token) {
                 current.superseded_at = Some(now);
@@ -81,6 +82,7 @@ impl State {
                     issued_at: now,
                     first_used_at: None,
                     superseded_at: None,
+                    last_used_at: None,
                 });
                 self.token_index.insert(rotation.new_token, update.session_id);
                 let cutoff = rotation.prune_superseded_before;
@@ -97,9 +99,16 @@ impl State {
         }
         if let Some(hash) = update.mark_used
             && let Some(token) = entry.tokens.iter_mut().find(|t| t.hash == hash)
-            && token.first_used_at.is_none()
         {
-            token.first_used_at = Some(now);
+            token.first_used_at.get_or_insert(now);
+            // A reissue is marked at its own `issued_at`; any later mark is a presentation and
+            // must not look like one, even with a clock that has not moved.
+            let reissued = rotated && update.rotation.is_some_and(|r| r.new_token == hash);
+            token.last_used_at = Some(if reissued {
+                now
+            } else {
+                now.max(token.issued_at + time::Duration::MICROSECOND)
+            });
         }
         let record = &mut entry.record;
         record.last_seen_at = now;
@@ -188,6 +197,7 @@ impl SessionStore for MemoryStore {
                             issued_at: session.created_at,
                             first_used_at: None,
                             superseded_at: None,
+                            last_used_at: None,
                         }],
                     },
                 );
@@ -230,6 +240,23 @@ impl SessionStore for MemoryStore {
                     )
                 });
             Some(newer.unwrap_or_default())
+        })
+    }
+
+    fn reissued_tokens_since(
+        &self,
+        session_id: Uuid,
+        since: OffsetDateTime,
+    ) -> impl Future<Output = Result<Option<u32>, StoreError>> + Send {
+        self.with(|state| {
+            let count = state.sessions.get(&session_id).map_or(0, |entry| {
+                entry
+                    .tokens
+                    .iter()
+                    .filter(|t| t.issued_at >= since && t.first_used_at == Some(t.issued_at))
+                    .count()
+            });
+            Some(u32::try_from(count).unwrap_or(u32::MAX))
         })
     }
 
@@ -334,6 +361,11 @@ mod tests {
     #[tokio::test]
     async fn newer_used_tokens_are_supported() {
         crate::testing::newer_used_tokens_are_supported(MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn token_use_is_supported() {
+        crate::testing::token_use_is_supported(MemoryStore::new()).await;
     }
 
     #[tokio::test]

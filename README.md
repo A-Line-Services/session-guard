@@ -27,7 +27,7 @@ Rotation is race-safe: the store applies it atomically, and when two requests pr
 | Outcome | When | Result |
 | --- | --- | --- |
 | Grace | Superseded less than the grace period ago | Accepted |
-| Orphaned | Superseded, and its successor was never presented (the reply was probably lost) | The request is scored with `orphaned_token`; if allowed, a fresh token is issued once and a `token_reissued` event is recorded; presenting it again counts as reuse. With `orphan_reissue_window` set, older orphans get `not_authenticated` |
+| Orphaned | Superseded, and its successor was never presented (the reply was probably lost) | The request is scored with `orphaned_token`; if allowed, a fresh token is issued and a `token_reissued` event is recorded; presenting it again counts as reuse, unless the same client lost that reply too (see `orphan_reissue_limit`). With `orphan_reissue_window` set, older orphans get `not_authenticated` |
 | Reuse | Superseded, and its successor was presented | Session revoked, a `token_reuse` event is recorded, `Rejection::Revoked` |
 
 Reuse is always enforced, even in shadow mode.
@@ -430,12 +430,18 @@ Not defended:
 **Orphan reissue.** If a superseded token's successor was never presented, the guard assumes the response was lost and rotates again instead of revoking.
 This gives the presenter a fresh token without proof that it is the legitimate client.
 The request is scored with `orphaned_token` (25) on top of the fingerprint checks, so a thief who replays an orphan first only gets a session if its fingerprint matches closely enough to stay below 40.
-Each orphan is reissued only once: the fresh token counts as used from the start, so presenting the orphan again is reuse and revokes the session.
+The fresh token counts as used from the start, so presenting the orphan again is reuse and revokes the session.
+One opt-in exception covers a double loss, where the reply with the reissue is lost too: with `orphan_reissue_limit` set (off by default), if the orphan comes back from the baseline's network with the same browser and OS, no client has presented the reissue, and the session had fewer than the limit's reissues in its period, it is reissued once more.
+Enable it only after every instance runs this version: older instances present tokens without recording it, so a reissue they served still looks unpresented. For the same reason, set the limit back to 0 before rolling back to an older version.
+Only `authenticate` records a presentation; `peek` and a request rejected because the session already awaits step-up do not, so a client that only did those still counts as not holding the reissue.
+The store rechecks that the reissue is still unpresented when it rotates, so a client presenting it in the meantime turns the orphan into reuse; tokens written by older versions count as presented. Parallel requests carrying the same orphan get one reissue between them; the others are accepted without one.
+That second reissue leaves a second used newer token, so a third loss in a row is always reuse. Only a presented orphan is spared: a reissue no client presented, presented after another reissue superseded it, is reuse (someone else replayed its orphan). Each double loss takes two reissues, so a limit of 3 per hour allows about one per hour. The lost reissue must be at most `orphan_reissue_window` old, or `rotation.interval` when no window is set, so a replay of the orphan from the same network and browser later than that is reuse. The limit's period must not exceed `rotation.reuse_detection`.
+A thief who holds the orphan and shares the victim's network and browser could use that once; the victim's next request then turns into reuse.
 The victim's next request presents a superseded token whose successor was used, which also revokes the session, so the thief's access lasts until the victim returns.
 `orphan_reissue_window` bounds how old a reissued orphan can be. Older orphans are rejected as `not_authenticated` and the session is left untouched, so whoever holds the successor keeps it.
 A zero window never reissues, so a client that loses a single rotation response is signed out.
 The cost of a window: a phone that lost a response while backgrounded and returns hours later is logged out.
-Without a window, a client that loses two rotation responses in a row is logged out.
+Without a window, a client that loses two rotation responses in a row is logged out, or three with `orphan_reissue_limit` set.
 
 ### CSRF
 
@@ -489,6 +495,7 @@ Apply a different set per route with `guard.layer().with(Checks::strict())`.
 | `thresholds` | step-up 40, revoke 80 |
 | `alert_dedup_window` | off (hook alerts are not deduplicated per subject) |
 | `orphan_reissue_window` | off (orphans are reissued until `rotation.reuse_detection` prunes them; zero never reissues) |
+| `orphan_reissue_limit` | 0 per hour: off (reissues after a double loss, e.g. 3 per hour, while the lost reissue is within `orphan_reissue_window`, or `rotation.interval` without one; the period must not exceed `rotation.reuse_detection`; enable only after every instance runs this version and set it back to 0 before rolling back; needs a store that tracks token use: memory and Postgres) |
 | `minimize_stored_events` | on (stored events keep the IP's /24 or /48, no raw User-Agent, no city) |
 | `keep_origin_client` | off (a session's origin keeps the IP's /24 or /48, no raw User-Agent, no city) |
 
