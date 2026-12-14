@@ -91,3 +91,93 @@ async fn stored_copy_keeps_the_stale_token() {
     assert_eq!(stored.stale_token, hooked(&h, EventKind::TokenReissued).stale_token);
     assert!(stored.stale_token.is_some());
 }
+
+/// One tracing event: its level and its fields, rendered.
+type LogLine = (tracing::Level, std::collections::BTreeMap<String, String>);
+
+/// Collects the fields of every tracing event, with its level.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<LogLine>>>);
+
+impl LogCapture {
+    /// The first `session event` log line of `kind`.
+    fn session_event(&self, kind: EventKind) -> LogLine {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, fields)| fields.get("kind").map(String::as_str) == Some(kind.as_str()))
+            .cloned()
+            .unwrap_or_else(|| panic!("no {kind} log line"))
+    }
+}
+
+struct Fields(std::collections::BTreeMap<String, String>);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields(std::collections::BTreeMap::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push((*event.metadata().level(), fields.0));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn reissue_logs_the_stale_token_at_info() {
+    let logs = LogCapture::default();
+    let _default = tracing::subscriber::set_default(logs.clone());
+    let h = harness();
+    let t0 = orphan(&h, Uuid::new_v4()).await;
+    authenticated(h.guard.authenticate(&t0, &home()).await.unwrap());
+
+    let (level, fields) = logs.session_event(EventKind::TokenReissued);
+    assert_eq!(level, tracing::Level::INFO);
+    assert_eq!(fields["superseded_for"], format!("{:?}", Some(mins(1))));
+    assert_eq!(fields["successor_used"], "Some(false)");
+}
+
+#[tokio::test]
+async fn reuse_logs_the_stale_token_at_warn() {
+    let logs = LogCapture::default();
+    let _default = tracing::subscriber::set_default(logs.clone());
+    let h = harness();
+    let t0 = login(&h, Uuid::new_v4()).await;
+    h.advance(mins(11));
+    let t1 = authenticated(h.guard.authenticate(&t0, &home()).await.unwrap())
+        .rotated
+        .unwrap();
+    authenticated(h.guard.authenticate(t1.expose(), &home()).await.unwrap());
+    h.advance(mins(2));
+    rejected(h.guard.authenticate(&t0, &home()).await.unwrap());
+
+    let (level, fields) = logs.session_event(EventKind::TokenReuse);
+    assert_eq!(level, tracing::Level::WARN);
+    assert_eq!(fields["superseded_for"], format!("{:?}", Some(mins(2))));
+    assert_eq!(fields["successor_used"], "Some(true)");
+}

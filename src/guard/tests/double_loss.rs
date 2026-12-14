@@ -270,6 +270,8 @@ struct Hooked {
     /// Once a double-loss check passed, answers `newer_used_tokens` with `None`, as a store
     /// that cannot list them would.
     blind_after_check: bool,
+    /// Rotates this token twice during the double-loss check and presents both successors.
+    rotate_twice_during_check: Mutex<Option<(TokenHash, OffsetDateTime)>>,
     checked: std::sync::atomic::AtomicBool,
 }
 
@@ -321,6 +323,30 @@ impl SessionStore for Hooked {
                 ..SessionUpdate::touch(session_id, at)
             };
             self.inner.apply(&update).await?;
+        }
+        let chain = self.rotate_twice_during_check.lock().unwrap().take();
+        if let Some((mut from, at)) = chain {
+            let chain = [TokenHash::of("chain-1"), TokenHash::of("chain-2")];
+            for next in chain {
+                let update = SessionUpdate {
+                    rotation: Some(crate::store::Rotation {
+                        new_token: next,
+                        supersede: crate::store::Supersede::Exact(from),
+                        prune_superseded_before: OffsetDateTime::UNIX_EPOCH,
+                    }),
+                    ..SessionUpdate::touch(session_id, at)
+                };
+                assert!(self.inner.apply(&update).await?);
+                from = next;
+            }
+            // Presented, not reissued, so they stay out of the reissue count.
+            for next in chain {
+                let update = SessionUpdate {
+                    mark_used: Some(next),
+                    ..SessionUpdate::touch(session_id, at + std::time::Duration::from_secs(1))
+                };
+                self.inner.apply(&update).await?;
+            }
         }
         let count = self.inner.reissued_tokens_since(session_id, since).await;
         if let Some(barrier) = &self.check_barrier {
@@ -496,6 +522,23 @@ async fn parallel_double_loss_on_a_store_that_cannot_list_newer_tokens_is_reuse(
         .filter(|outcome| matches!(outcome, Outcome::Rejected(Rejection::Revoked)))
         .count();
     assert_eq!(revoked, 1);
+    assert_eq!(events.lock().unwrap().last(), Some(&EventKind::TokenReuse));
+    assert_eq!(store.inner.session_count(), 0);
+}
+
+#[tokio::test]
+async fn reissue_rotated_twice_between_check_and_rotation_is_reuse() {
+    let store = Arc::new(Hooked::default());
+    let (guard, clock, events) = hooked_guard(&store);
+    let (t0, reissue) = hooked_double_loss(&guard, &clock).await;
+    *store.rotate_twice_during_check.lock().unwrap() = Some((reissue, clock.now()));
+
+    // The reissue still reads as unpresented, but two newer tokens were used since: not a
+    // parallel request's single reissue, so a client holds the chain.
+    assert_eq!(
+        rejected(guard.authenticate(&t0, &home()).await.unwrap()),
+        Rejection::Revoked
+    );
     assert_eq!(events.lock().unwrap().last(), Some(&EventKind::TokenReuse));
     assert_eq!(store.inner.session_count(), 0);
 }

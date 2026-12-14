@@ -539,10 +539,13 @@ pub async fn last_use_is_tracked<St: SessionStore>(store: St) {
         found.token.is_unpresented_reissue(),
         "a reissue is used but not presented"
     );
-    if let Some(listed) = store.newer_used_tokens(&first).await.unwrap() {
-        assert_eq!(listed.len(), 1);
-        assert!(listed[0].is_unpresented_reissue());
-    }
+    let listed = store.newer_used_tokens(&first).await.unwrap();
+    assert!(
+        listed
+            .as_deref()
+            .is_none_or(|l| matches!(l, [t] if t.is_unpresented_reissue())),
+        "listed as an unpresented reissue: {listed:?}"
+    );
 
     store
         .apply(&SessionUpdate {
@@ -555,10 +558,13 @@ pub async fn last_use_is_tracked<St: SessionStore>(store: St) {
     assert_eq!(found.token.first_used_at, Some(now + secs(2)));
     assert_eq!(found.token.last_used_at, Some(now + secs(7)));
     assert!(!found.token.is_unpresented_reissue());
-    if let Some(listed) = store.newer_used_tokens(&first).await.unwrap() {
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].last_used_at, Some(now + secs(7)));
-    }
+    let listed = store.newer_used_tokens(&first).await.unwrap();
+    assert!(
+        listed
+            .as_deref()
+            .is_none_or(|l| matches!(l, [t] if t.last_used_at == Some(now + secs(7)))),
+        "listed with its presentation: {listed:?}"
+    );
 }
 
 /// [`Supersede::UnpresentedReissue`] rotates only while that exact token is current and still an
