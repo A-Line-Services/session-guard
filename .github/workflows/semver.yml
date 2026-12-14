@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # The baseline below is a commit, so it has to be in the clone.
+          fetch-depth: 0
 
       # The version is bumped after merge from the PR's release label, so check
       # against the level that label will release instead of Cargo.toml's version.
@@ -46,3 +48,6 @@ jobs:
       - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
         with:
           release-type: ${{ steps.release.outputs.type }}
+          # Check only this PR's changes: against the last release, breaking changes merged
+          # since would fail every later PR until the next release.
+          baseline-rev: ${{ github.event.pull_request.base.sha }}
